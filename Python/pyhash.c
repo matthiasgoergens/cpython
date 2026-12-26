@@ -105,6 +105,45 @@ _Py_HashDouble(PyObject *inst, double v)
         m = -m;
     }
 
+#ifdef _Py_HASH_SECRET_MODULUS
+    /* Collect the mantissa as an integer x, 28 bits at a time, so that
+       |v| == x * 2**e. */
+    x = 0;
+    while (m) {
+        m *= 268435456.0;  /* 2**28 */
+        e -= 28;
+        y = (Py_uhash_t)m;  /* pull out integer part */
+        m -= y;
+        if (x >> 32) {
+            x = _Py_HashModulus_Reduce(((unsigned __int128)x << 28) + y);
+        }
+        else {
+            x = (x << 28) + y;  /* < 2**60 <= p */
+        }
+    }
+
+    if (x != 0) {
+        if (e < 0 && e > -64 && (x & (((Py_uhash_t)1 << -e) - 1)) == 0) {
+            /* an integer below 2**60: it is its own reduction */
+            x >>= -e;
+        }
+        else if (e >= 0 && e < 60 && (x >> (60 - e)) == 0) {
+            x <<= e;
+        }
+        else {
+            /* x * 2**e mod p, with 2**e from two table lookups */
+            int ee = e + _Py_HASH_POW2_BIAS;
+            assert(ee >= 0 && (ee >> 6) < 35);
+            x = _Py_HashModulus_MulMod(x, _Py_HashModulus.pow2_lo[ee & 63]);
+            x = _Py_HashModulus_MulMod(x, _Py_HashModulus.pow2_hi[ee >> 6]);
+        }
+    }
+
+    x = x * sign;
+    if (x == (Py_uhash_t)-1)
+        x = (Py_uhash_t)-2;
+    return (Py_hash_t)x;
+#else
     /* process 28 bits at a time;  this should work well both for binary
        and hexadecimal floating point. */
     x = 0;
@@ -127,6 +166,7 @@ _Py_HashDouble(PyObject *inst, double v)
     if (x == (Py_uhash_t)-1)
         x = (Py_uhash_t)-2;
     return (Py_hash_t)x;
+#endif
 }
 
 Py_hash_t
@@ -467,6 +507,127 @@ siphash24(uint64_t k0, uint64_t k1, const void *src, Py_ssize_t src_sz) {
     return t;
 }
 #endif
+
+#ifdef _Py_HASH_SECRET_MODULUS
+_Py_HashModulus_t _Py_HashModulus = {0};
+
+/* a * b mod p for an arbitrary candidate p in [2**60, 2**61) */
+static inline uint64_t
+mulmod_p(uint64_t a, uint64_t b, uint64_t p, uint64_t mu)
+{
+    unsigned __int128 t = (unsigned __int128)a * b;
+    uint64_t q = (uint64_t)(((unsigned __int128)(uint64_t)(t >> 60) * mu) >> 62);
+    uint64_t r = (uint64_t)t - q * p;
+    if (r >= p) {
+        r -= p;
+    }
+    if (r >= p) {
+        r -= p;
+    }
+    return r;
+}
+
+static uint64_t
+powmod_p(uint64_t base, uint64_t exp, uint64_t p, uint64_t mu)
+{
+    uint64_t result = 1;
+    while (exp) {
+        if (exp & 1) {
+            result = mulmod_p(result, base, p, mu);
+        }
+        base = mulmod_p(base, base, p, mu);
+        exp >>= 1;
+    }
+    return result;
+}
+
+static uint64_t
+barrett_mu(uint64_t p)
+{
+    return (uint64_t)(((unsigned __int128)1 << 122) / p);
+}
+
+/* Deterministic Miller-Rabin; these bases are sufficient below 3.3e24. */
+static int
+is_prime_61(uint64_t p)
+{
+    static const uint64_t bases[] = {2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37};
+    for (size_t i = 1; i < Py_ARRAY_LENGTH(bases); i++) {
+        if (p % bases[i] == 0) {
+            return 0;
+        }
+    }
+    uint64_t mu = barrett_mu(p);
+    uint64_t d = p - 1;
+    int s = 0;
+    while ((d & 1) == 0) {
+        d >>= 1;
+        s++;
+    }
+    for (size_t i = 0; i < Py_ARRAY_LENGTH(bases); i++) {
+        uint64_t x = powmod_p(bases[i], d, p, mu);
+        if (x == 1 || x == p - 1) {
+            continue;
+        }
+        int composite = 1;
+        for (int r = 1; r < s; r++) {
+            x = mulmod_p(x, x, p, mu);
+            if (x == p - 1) {
+                composite = 0;
+                break;
+            }
+        }
+        if (composite) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+void
+_Py_HashModulus_Init(void)
+{
+    static const unsigned char zeros[sizeof(_Py_HashSecret_t)] = {0};
+    uint64_t p;
+
+    if (memcmp(&_Py_HashSecret, zeros, sizeof(zeros)) == 0) {
+        /* hash randomization disabled: the classic modulus */
+        p = PyHASH_MODULUS;
+    }
+    else {
+        static const char label[] = "numeric hash modulus";
+        uint64_t c = siphash13(_Py_HashSecret.siphash.k0,
+                               _Py_HashSecret.siphash.k1,
+                               label, sizeof(label) - 1);
+        p = (c & (((uint64_t)1 << 60) - 1)) | ((uint64_t)1 << 60) | 1;
+        while (!is_prime_61(p)) {
+            p += 2;
+            if (p >> 61) {
+                p = ((uint64_t)1 << 60) + 1;
+            }
+        }
+    }
+
+    uint64_t mu = barrett_mu(p);
+    _Py_HashModulus_t *st = &_Py_HashModulus;
+    st->p = p;
+    st->mu = mu;
+    st->inv10 = powmod_p(10, p - 2, p, mu);
+
+    uint64_t x = 1;
+    for (int i = 0; i < 64; i++) {
+        st->pow2_lo[i] = x;
+        x = mulmod_p(x, 2, p, mu);
+    }
+    /* here x == 2**64 mod p */
+    uint64_t inv2 = (p + 1) / 2;
+    uint64_t h = powmod_p(inv2, _Py_HASH_POW2_BIAS, p, mu);
+    for (int i = 0; i < 35; i++) {
+        st->pow2_hi[i] = h;
+        h = mulmod_p(h, x, p, mu);
+    }
+}
+#endif  // _Py_HASH_SECRET_MODULUS
 
 uint64_t
 _Py_KeyedHash(uint64_t key, const void *src, Py_ssize_t src_sz)

@@ -21,6 +21,7 @@ Data members:
 #include "pycore_frame.h"         // _PyInterpreterFrame
 #include "pycore_import.h"        // _PyImport_SetDLOpenFlags()
 #include "pycore_initconfig.h"    // _PyStatus_EXCEPTION()
+#include "pycore_pyhash.h"        // _Py_HashModulus
 #include "pycore_interpframe.h"   // _PyFrame_GetFirstComplete()
 #include "pycore_long.h"          // _PY_LONG_MAX_STR_DIGITS_THRESHOLD
 #include "pycore_modsupport.h"    // _PyModule_CreateInitialized()
@@ -1591,7 +1592,11 @@ get_hash_info(PyThreadState *tstate)
     } while(0)
 
     SET_HASH_INFO_ITEM(PyLong_FromLong(8 * sizeof(Py_hash_t)));
+#ifdef _Py_HASH_SECRET_MODULUS
+    SET_HASH_INFO_ITEM(PyLong_FromUnsignedLongLong(_Py_HashModulus.p));
+#else
     SET_HASH_INFO_ITEM(PyLong_FromSsize_t(PyHASH_MODULUS));
+#endif
     SET_HASH_INFO_ITEM(PyLong_FromLong(PyHASH_INF));
     SET_HASH_INFO_ITEM(PyLong_FromLong(0));  // This is no longer used
     SET_HASH_INFO_ITEM(PyLong_FromLong(PyHASH_IMAG));

@@ -31,6 +31,7 @@
 
 #include <Python.h>
 #include "pycore_object.h"        // _PyObject_VisitType()
+#include "pycore_pyhash.h"        // _Py_HashModulus
 #include "pycore_pystate.h"       // _PyThreadState_GET()
 #include "pycore_tuple.h"         // _PyTuple_FromPair
 #include "pycore_typeobject.h"
@@ -5884,7 +5885,19 @@ _decimal_Decimal___floor___impl(PyObject *self, PyTypeObject *cls)
 static Py_hash_t
 _dec_hash(PyDecObject *v)
 {
-#if defined(CONFIG_64) && PyHASH_BITS == 61
+#if defined(CONFIG_64) && defined(_Py_HASH_SECRET_MODULUS)
+    /* the per-process modulus: 2**60 <= p < 2**61, always 19 digits */
+    mpd_uint_t p_data[1] = {_Py_HashModulus.p};
+    mpd_t p = {MPD_POS|MPD_STATIC|MPD_CONST_DATA, 0, 19, 1, 1, p_data};
+    /* Inverse of 10 modulo p */
+    mpd_uint_t inv10_p_data[1] = {_Py_HashModulus.inv10};
+    mpd_ssize_t inv10_digits = 1;
+    for (uint64_t t = _Py_HashModulus.inv10; t >= 10; t /= 10) {
+        inv10_digits++;
+    }
+    mpd_t inv10_p = {MPD_POS|MPD_STATIC|MPD_CONST_DATA,
+                     0, inv10_digits, 1, 1, inv10_p_data};
+#elif defined(CONFIG_64) && PyHASH_BITS == 61
     /* 2**61 - 1 */
     mpd_uint_t p_data[1] = {2305843009213693951ULL};
     mpd_t p = {MPD_POS|MPD_STATIC|MPD_CONST_DATA, 0, 19, 1, 1, p_data};

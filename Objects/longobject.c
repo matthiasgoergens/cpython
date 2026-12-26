@@ -9,6 +9,7 @@
 #include "pycore_call.h"          // _PyObject_MakeTpCall
 #include "pycore_freelist.h"      // _Py_FREELIST_FREE, _Py_FREELIST_POP
 #include "pycore_long.h"          // _Py_SmallInts
+#include "pycore_pyhash.h"        // _Py_HashModulus_Reduce()
 #include "pycore_object.h"        // _PyObject_Init()
 #include "pycore_runtime.h"       // _PY_NSMALLPOSINTS
 #include "pycore_stackref.h"
@@ -3834,6 +3835,28 @@ long_hash(PyObject *obj)
     assert(x < PyHASH_MODULUS);
 #endif
 
+#ifdef _Py_HASH_SECRET_MODULUS
+    /* Here x < 2**60 <= p, so ints of up to two digits are their own
+       reduction, as with the fixed modulus.  Fold in the remaining digits
+       two at a time: x * 2**60 + (two digits) < 2**122. */
+    Py_BUILD_ASSERT(PyLong_SHIFT == 30);
+    if (i & 1) {
+        --i;
+        x = _Py_HashModulus_Reduce(((unsigned __int128)x << PyLong_SHIFT)
+                                   + v->long_value.ob_digit[i]);
+    }
+    while (i > 0) {
+        i -= 2;
+        uint64_t two = ((uint64_t)v->long_value.ob_digit[i + 1] << PyLong_SHIFT)
+                       | v->long_value.ob_digit[i];
+        x = _Py_HashModulus_Reduce(((unsigned __int128)x << (2 * PyLong_SHIFT))
+                                   + two);
+    }
+    x = x * sign;
+    if (x == (Py_uhash_t)-1)
+        x = (Py_uhash_t)-2;
+    return (Py_hash_t)x;
+#else
     while (--i >= 0) {
         /* Here x is a quantity in the range [0, PyHASH_MODULUS); we
            want to compute x * 2**PyLong_SHIFT + v->long_value.ob_digit[i] modulo
@@ -3870,6 +3893,7 @@ long_hash(PyObject *obj)
     if (x == (Py_uhash_t)-1)
         x = (Py_uhash_t)-2;
     return (Py_hash_t)x;
+#endif
 }
 
 

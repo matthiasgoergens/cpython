@@ -90,4 +90,57 @@ extern int _Py_HashSecret_Initialized;
 
 extern uint64_t _Py_KeyedHash(uint64_t key, const void *src, Py_ssize_t src_sz);
 
+
+/* Secret modulus for numeric hashes (prototype).
+ *
+ * Numeric hashes reduce modulo a prime P.  Instead of the fixed Mersenne
+ * prime 2**61 - 1, P is a per-process prime with 2**60 <= P < 2**61, derived
+ * from the hash secret.  With PYTHONHASHSEED=0 it is 2**61 - 1 as before.
+ *
+ * Only on platforms with a 128-bit integer type and a 61-bit hash modulus;
+ * elsewhere the fixed modulus is kept.
+ */
+#if defined(__SIZEOF_INT128__) && PyHASH_BITS == 61
+#  define _Py_HASH_SECRET_MODULUS 1
+
+#define _Py_HASH_POW2_BIAS 1152   /* 18 * 64 */
+
+typedef struct {
+    uint64_t p;             /* the modulus */
+    uint64_t mu;            /* floor(2**122 / p), for Barrett reduction */
+    uint64_t inv10;         /* inverse of 10 modulo p (for _decimal) */
+    uint64_t pow2_lo[64];   /* 2**i mod p */
+    uint64_t pow2_hi[35];   /* 2**(64*i - _Py_HASH_POW2_BIAS) mod p */
+} _Py_HashModulus_t;
+
+// Export for '_decimal' shared extension
+PyAPI_DATA(_Py_HashModulus_t) _Py_HashModulus;
+
+extern void _Py_HashModulus_Init(void);
+
+/* Reduce t modulo p.  Requires t < 2**122. */
+static inline uint64_t
+_Py_HashModulus_Reduce(unsigned __int128 t)
+{
+    uint64_t p = _Py_HashModulus.p;
+    uint64_t q = (uint64_t)(((unsigned __int128)(uint64_t)(t >> 60)
+                             * _Py_HashModulus.mu) >> 62);
+    uint64_t r = (uint64_t)t - q * p;
+    if (r >= p) {
+        r -= p;
+    }
+    if (r >= p) {
+        r -= p;
+    }
+    return r;
+}
+
+/* a * b modulo p.  Requires a, b < 2**61. */
+static inline uint64_t
+_Py_HashModulus_MulMod(uint64_t a, uint64_t b)
+{
+    return _Py_HashModulus_Reduce((unsigned __int128)a * b);
+}
+#endif  // secret modulus
+
 #endif  // !Py_INTERNAL_PYHASH_H

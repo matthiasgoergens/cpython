@@ -585,6 +585,9 @@ _Py_HashRandomization_Init(const PyConfig *config)
                                  "to initialize Python");
         }
     }
+#ifdef _Py_HASH_SECRET_MODULUS
+    _Py_HashModulus_Init();
+#endif
     return _PyStatus_OK();
 }
 

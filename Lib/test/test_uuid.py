@@ -270,6 +270,16 @@ class BaseTestUUID:
         resorted.sort()
         equal(ascending, resorted)
 
+    def test_hash(self):
+        u = self.uuid.UUID('12345678-1234-5678-1234-567812345678')
+        self.assertEqual(hash(u), hash(self.uuid.UUID(int=u.int)))
+        # The hash must not be the (unrandomized) hash of the integer value:
+        # these UUIDs all have an integer value with hash 0.
+        modulus = sys.hash_info.modulus
+        uuids = [self.uuid.UUID(int=i * modulus) for i in range(1, 101)]
+        self.assertEqual({hash(u.int) for u in uuids}, {0})
+        self.assertGreater(len({hash(u) for u in uuids}), 90)
+
     def test_exceptions(self):
         badvalue = lambda f: self.assertRaises(ValueError, f)
         badtype = lambda f: self.assertRaises(TypeError, f)

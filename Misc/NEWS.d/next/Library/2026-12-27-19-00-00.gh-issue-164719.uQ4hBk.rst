@@ -1,0 +1,4 @@
+The hash of a :class:`uuid.UUID` is now computed from its bytes instead of its
+integer value, so it is covered by hash randomization. Previously, UUIDs could
+be crafted to share one hash value, which made building a :class:`set` or
+:class:`dict` of them take quadratic time.

@@ -818,12 +818,13 @@ _odict_clear_nodes(PyODictObject *od)
     node = _odict_FIRST(od);
     _odict_FIRST(od) = NULL;
     _odict_LAST(od) = NULL;
+    /* Do this before a key's __del__ can use an iterator over the nodes. */
+    od->od_state++;
     while (node != NULL) {
         next = _odictnode_NEXT(node);
         _odictnode_DEALLOC(node);
         node = next;
     }
-    od->od_state++;
 }
 
 /* There isn't any memory management of nodes past this point. */
@@ -1712,7 +1713,9 @@ typedef struct {
     PyODictObject *di_odict;
     Py_ssize_t di_size;
     size_t di_state;
-    PyObject *di_current;
+    /* The next node, or NULL at the end.  It is only valid while od_state is
+       equal to di_state. */
+    _ODictNode *di_node;
     PyObject *di_result; /* reusable result tuple for iteritems */
 } odictiterobject;
 
@@ -1722,7 +1725,6 @@ odictiter_dealloc(PyObject *op)
     odictiterobject *di = (odictiterobject*)op;
     _PyObject_GC_UNTRACK(di);
     Py_XDECREF(di->di_odict);
-    Py_XDECREF(di->di_current);
     if ((di->kind & _odict_ITER_ITEMS) == _odict_ITER_ITEMS) {
         Py_DECREF(di->di_result);
     }
@@ -1734,23 +1736,21 @@ odictiter_traverse(PyObject *op, visitproc visit, void *arg)
 {
     odictiterobject *di = (odictiterobject*)op;
     Py_VISIT(di->di_odict);
-    Py_VISIT(di->di_current);  /* A key could be any type, not just str. */
     Py_VISIT(di->di_result);
     return 0;
 }
 
-/* In order to protect against modifications during iteration, we track
- * the current key instead of the current node. */
+/* In order to protect against modifications during iteration, we compare
+ * od_state, which changes whenever a node is added, moved or removed. */
 static PyObject *
 odictiter_nextkey_lock_held(odictiterobject *di)
 {
     assert(di->di_odict != NULL);
     _Py_CRITICAL_SECTION_ASSERT_OBJECT_LOCKED(di->di_odict);
-    PyObject *key = NULL;
-    _ODictNode *node;
+    PyObject *key;
     int reversed = di->kind & _odict_ITER_REVERSED;
 
-    if (di->di_current == NULL)
+    if (di->di_node == NULL)
         goto done;  /* We're already done. */
 
     /* Check for unsupported changes. */
@@ -1766,32 +1766,15 @@ odictiter_nextkey_lock_held(odictiterobject *di)
         return NULL;
     }
 
-    /* Get the key. */
-    node = _odict_find_node(di->di_odict, di->di_current);
-    if (node == NULL) {
-        if (!PyErr_Occurred())
-            _PyErr_SetKeyError(di->di_current);
-        /* Must have been deleted. */
-        Py_CLEAR(di->di_current);
-        return NULL;
-    }
-    key = di->di_current;
-
-    /* Advance to the next key. */
-    node = reversed ? _odictnode_PREV(node) : _odictnode_NEXT(node);
-    if (node == NULL) {
-        /* Reached the end. */
-        di->di_current = NULL;
-    }
-    else {
-        di->di_current = Py_NewRef(_odictnode_KEY(node));
-    }
-
+    /* Get the key and advance to the next one. */
+    key = Py_NewRef(_odictnode_KEY(di->di_node));
+    di->di_node = reversed ? _odictnode_PREV(di->di_node)
+                           : _odictnode_NEXT(di->di_node);
     return key;
 
 done:
-    Py_CLEAR(di->di_odict);
-    return key;
+    di->di_node = NULL;
+    return NULL;
 }
 
 
@@ -1806,6 +1789,10 @@ odictiter_nextkey(odictiterobject *di)
     Py_BEGIN_CRITICAL_SECTION(di->di_odict);
     res = odictiter_nextkey_lock_held(di);
     Py_END_CRITICAL_SECTION();
+    if (di->di_node == NULL && res == NULL) {
+        /* This can deallocate the odict, so its lock can't be held here. */
+        Py_CLEAR(di->di_odict);
+    }
     return res;
 }
 
@@ -1830,7 +1817,12 @@ odictiter_iternext_impl(PyObject *self)
         return key;
     }
 
-    if (PyDict_GetItemRef((PyObject *)di->di_odict, key, &value) != 1) {
+    /* This can call __eq__, and a nested next() on this iterator can then
+       drop its reference to the odict. */
+    PyObject *od = Py_NewRef(di->di_odict);
+    int found = PyDict_GetItemRef(od, key, &value);
+    Py_DECREF(od);
+    if (found != 1) {
         if (!PyErr_Occurred())
             _PyErr_SetKeyError(key);
         Py_DECREF(key);
@@ -1868,7 +1860,7 @@ odictiter_iternext_impl(PyObject *self)
     return result;
 
 error:
-    Py_CLEAR(di->di_current);
+    di->di_node = NULL;
     Py_CLEAR(di->di_odict);
     return NULL;
 }
@@ -1886,12 +1878,10 @@ odictiter_reduce(PyObject *op, PyObject *Py_UNUSED(ignored))
     /* copy the iterator state */
     odictiterobject tmp = *di;
     Py_XINCREF(tmp.di_odict);
-    Py_XINCREF(tmp.di_current);
 
     /* iterate the temporary into a list */
     PyObject *list = PySequence_List((PyObject*)&tmp);
     Py_XDECREF(tmp.di_odict);
-    Py_XDECREF(tmp.di_current);
     if (list == NULL) {
         return NULL;
     }
@@ -1960,7 +1950,7 @@ odictiter_new(PyODictObject *od, int kind)
     di->kind = kind;
     Py_BEGIN_CRITICAL_SECTION(od);
     node = reversed ? _odict_LAST(od) : _odict_FIRST(od);
-    di->di_current = node ? Py_NewRef(_odictnode_KEY(node)) : NULL;
+    di->di_node = node;
     di->di_size = PyODict_SIZE(od);
     di->di_state = od->od_state;
     di->di_odict = (PyODictObject*)Py_NewRef(od);

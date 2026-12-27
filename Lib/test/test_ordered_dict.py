@@ -1098,6 +1098,71 @@ class CPythonOrderedDictSideEffects:
         od.clear()
         self.assertEqual(list(od), [])
 
+    def test_issue142637_reentrant_next(self):
+        # gh-142637: an iterator that looks up a value can be used up by the
+        # __eq__ of a key.
+        class Key:
+            def __hash__(self):
+                return 1
+            def __eq__(self, other):
+                nonlocal armed
+                if armed:
+                    armed = False
+                    for _ in it:
+                        pass
+                return self is other
+
+        for method in 'keys', 'values', 'items', '__reversed__':
+            with self.subTest(method=method):
+                armed = False
+                # The iterator has the only reference to the dict.
+                it = iter(getattr(self.OrderedDict((Key(), i)
+                                                   for i in range(4)),
+                                  method)())
+                next(it)
+                armed = True
+                self.assertLessEqual(len(list(it)), 3)
+                # Like for a dict, iterating over the keys doesn't compare them.
+                self.assertEqual(armed, method in ('keys', '__reversed__'))
+                self.assertEqual(list(it), [])
+
+    def test_issue142637_next_during_clear(self):
+        # gh-142637: the nodes are freed while the keys' __del__ is called.
+        class Key:
+            def __del__(self):
+                try:
+                    next(it)
+                except (RuntimeError, StopIteration) as exc:
+                    errors.append(type(exc))
+                else:
+                    errors.append(None)
+
+        od = self.OrderedDict((Key(), i) for i in range(5))
+        errors = []
+        it = iter(od)
+        next(it)
+        od.clear()
+        self.assertEqual(errors, [RuntimeError] + [StopIteration] * 4)
+
+    def test_issue142637_iterate_inconsistent_keys(self):
+        # gh-142637: iterating over the keys must end, even if the keys
+        # are equal to each other now.
+        class Key:
+            def __hash__(self):
+                return 1
+            def __eq__(self, other):
+                return equal
+
+        equal = False
+        keys = [Key() for _ in range(5)]
+        od = self.OrderedDict.fromkeys(keys)
+        equal = True
+        for it, expected in ((iter(od), keys),
+                             (reversed(od), keys[::-1])):
+            for key in expected:
+                self.assertIs(next(it), key)
+            self.assertRaises(StopIteration, next, it)
+
 
 @unittest.skipUnless(c_coll, 'requires the C version of the collections module')
 class CPythonOrderedDictTests(OrderedDictTests,

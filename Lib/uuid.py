@@ -317,7 +317,9 @@ class UUID:
         return NotImplemented
 
     def __hash__(self):
-        return hash(self.int)
+        # Hash the bytes, not the int: str and bytes hashes are randomized,
+        # int hashes are not.
+        return hash(self.int.to_bytes(16))
 
     def __int__(self):
         return self.int

@@ -1136,6 +1136,22 @@ class TestBinaryPlistlib(unittest.TestCase):
                 with self.assertRaises(plistlib.InvalidFileException):
                     self.decode(bytes([token]) + b'\x00'*16)
 
+    def test_dict_key_not_string(self):
+        # A dictionary key must be a string.
+        keys = {
+            'int': b'\x10\x07',
+            'real': b'\x23\x3f\xf8\x00\x00\x00\x00\x00\x00',
+            'bool': b'\x09',
+            'data': b'\x41a',
+            'uid': b'\x80\x07',
+        }
+        for name, key in keys.items():
+            with self.subTest(name):
+                with self.assertRaises(plistlib.InvalidFileException):
+                    self.decode(b'\xd1\x01\x02', key, b'\x08')
+        self.assertEqual(self.decode(b'\xd1\x01\x02', b'\x51a', b'\x08'),
+                         {'a': False})
+
     def test_invalid_binary(self):
         for name, data in INVALID_BINARY_PLISTS:
             with self.subTest(name):

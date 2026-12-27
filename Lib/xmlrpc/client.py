@@ -759,7 +759,10 @@ class Unmarshaller:
         dict = {}
         items = self._stack[mark:]
         for i in range(0, len(items), 2):
-            dict[items[i]] = items[i+1]
+            key = items[i]
+            if type(key) is not str:
+                raise ResponseError("struct member name must be a string")
+            dict[key] = items[i+1]
         self._stack[mark:] = [dict]
         self._value = 0
     dispatch["struct"] = end_struct

@@ -634,7 +634,10 @@ class _BinaryPlistParser:
             self._objects[ref] = result
             try:
                 for k, o in zip(key_refs, obj_refs):
-                    result[self._read_object(k)] = self._read_object(o)
+                    key = self._read_object(k)
+                    if type(key) is not str:
+                        raise InvalidFileException()
+                    result[key] = self._read_object(o)
             except TypeError:
                 raise InvalidFileException()
         else:

@@ -1776,6 +1776,106 @@ class DictTest(unittest.TestCase):
 
         self.assertEqual(len(d), 1)
 
+    def check_usable(self, d):
+        self.assertEqual(len(d), len([k for k in d]))
+        self.assertEqual(len(d), len(d.copy()))
+        for i in range(20):
+            d[f'new {i}'] = i
+        self.assertEqual(len(d), len([k for k in d]))
+        for i in range(20):
+            self.assertEqual(d.pop(f'new {i}'), i)
+
+    def test_readd_with_other_hash_during_lookup(self):
+        # gh-164739: the comparison removes the matching key and adds it
+        # again to the same entry, but with another hash.
+        class Key:
+            def __init__(self, h):
+                self.h = h
+            def __hash__(self):
+                return self.h
+
+        class Evil(Key):
+            __hash__ = Key.__hash__
+            def __eq__(self, other):
+                if k.h == 1:
+                    d.popitem()
+                    k.h = 8
+                    d[k] = None
+                return True
+
+        for remove in dict.__delitem__, dict.pop:
+            with self.subTest(remove=remove):
+                k = Key(1)
+                d = {Key(3): None, k: None}
+                try:
+                    remove(d, Evil(1))
+                except KeyError:
+                    pass
+                self.assertNotIn(Key(0), d)
+                self.check_usable(d)
+
+    def test_smaller_keys_at_same_address_during_lookup(self):
+        # gh-164739: the comparison replaces the keys object with a smaller
+        # one, which can be allocated at the address of the old one.
+        class Key:
+            def __init__(self, h):
+                self.h = h
+            def __hash__(self):
+                return self.h
+
+        class Evil(Key):
+            __hash__ = Key.__hash__
+            def __eq__(self, other):
+                nonlocal armed
+                if armed:
+                    armed = False
+                    d.clear()
+                    d.update(small)
+                return True
+
+        small = {Key(1000 + i): None for i in range(100)}
+        keep = []
+        for _ in range(10):
+            d = {}
+            for i in range(300):
+                d[Key(i)] = [i]
+            # Use up the smaller gaps in the heap.
+            keep.append([small.copy() for _ in range(300)])
+            armed = True
+            self.assertEqual(d.get(Evil(299), 'missing'), 'missing')
+
+    def test_rebuild_with_other_hashes_during_lookup(self):
+        # gh-164739: the comparison fills the dict again with the same keys
+        # but other hashes.  The new keys object can be at the address of
+        # the old one and have the same size.
+        class Key:
+            def __init__(self, h):
+                self.h = h
+            def __hash__(self):
+                return self.h
+            def __eq__(self, other):
+                nonlocal armed
+                if armed:
+                    armed = False
+                    d.clear()
+                    x.h, a.h = 3, 7
+                    for k in x, b, a:
+                        d[k] = None
+                return False
+
+        for remove in dict.__delitem__, dict.pop:
+            with self.subTest(remove=remove):
+                armed = False
+                x, b, a = Key(9), Key(1), Key(1)
+                d = {x: None, b: None, a: None}
+                armed = True
+                try:
+                    remove(d, a)
+                except KeyError:
+                    pass
+                self.assertFalse(armed)
+                self.check_usable(d)
+
     def test_split_table_update_with_str_subclass(self):
         # gh-142218: inserting into a split table dictionary with a non str
         # key that matches an existing key.

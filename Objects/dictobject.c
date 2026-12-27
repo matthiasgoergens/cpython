@@ -1168,13 +1168,20 @@ compare_unicode_generic(PyDictObject *mp, PyDictKeysObject *dk,
 
     if (unicode_get_hash(ep->me_key) == hash) {
         PyObject *startkey = ep->me_key;
+        uint8_t log2_size = dk->dk_log2_size;
+        uint8_t kind = dk->dk_kind;
         Py_INCREF(startkey);
         int cmp = PyObject_RichCompareBool(startkey, key, Py_EQ);
         Py_DECREF(startkey);
         if (cmp < 0) {
             return DKIX_ERROR;
         }
-        if (dk == mp->ma_keys && ep->me_key == startkey) {
+        /* The comparison can replace the keys object, and the new one can
+         * be at the same address with another size or kind.  Then ep does
+         * not point to an entry. */
+        if (dk == mp->ma_keys
+            && dk->dk_log2_size == log2_size && dk->dk_kind == kind
+            && ep->me_key == startkey) {
             return cmp;
         }
         else {
@@ -1224,13 +1231,20 @@ compare_generic(PyDictObject *mp, PyDictKeysObject *dk,
     }
     if (ep->me_hash == hash) {
         PyObject *startkey = ep->me_key;
+        uint8_t log2_size = dk->dk_log2_size;
+        uint8_t kind = dk->dk_kind;
         Py_INCREF(startkey);
         int cmp = PyObject_RichCompareBool(startkey, key, Py_EQ);
         Py_DECREF(startkey);
         if (cmp < 0) {
             return DKIX_ERROR;
         }
-        if (dk == mp->ma_keys && ep->me_key == startkey) {
+        /* The comparison can replace the keys object, and the new one can
+         * be at the same address with another size or kind.  Then ep does
+         * not point to an entry. */
+        if (dk == mp->ma_keys
+            && dk->dk_log2_size == log2_size && dk->dk_kind == kind
+            && ep->me_key == startkey) {
             return cmp;
         }
         else {
@@ -3006,8 +3020,7 @@ delete_index_from_values(PyDictValues *values, Py_ssize_t ix)
 }
 
 static void
-delitem_common(PyDictObject *mp, Py_hash_t hash, Py_ssize_t ix,
-               PyObject *old_value)
+delitem_common(PyDictObject *mp, Py_ssize_t ix, PyObject *old_value)
 {
     assert(can_modify_dict(mp));
 
@@ -3023,6 +3036,12 @@ delitem_common(PyDictObject *mp, Py_hash_t hash, Py_ssize_t ix,
         ASSERT_CONSISTENT(mp);
     }
     else {
+        /* Use the entry's own hash.  The hash that was looked up can differ
+         * if a key's __eq__ changed the dict during the lookup, and then it
+         * need not lead to this entry. */
+        Py_hash_t hash = DK_IS_UNICODE(mp->ma_keys)
+            ? unicode_get_hash(DK_UNICODE_ENTRIES(mp->ma_keys)[ix].me_key)
+            : DK_ENTRIES(mp->ma_keys)[ix].me_hash;
         Py_ssize_t hashpos = lookdict_index(mp->ma_keys, hash, ix);
         assert(hashpos >= 0);
 
@@ -3090,7 +3109,7 @@ _PyDict_DelItem_KnownHash_LockHeld(PyObject *op, PyObject *key, Py_hash_t hash)
     }
 
     _PyDict_NotifyEvent(PyDict_EVENT_DELETED, mp, key, NULL);
-    delitem_common(mp, hash, ix, old_value);
+    delitem_common(mp, ix, old_value);
     return 0;
 }
 
@@ -3135,7 +3154,7 @@ delitemif_lock_held(PyObject *op, PyObject *key,
 
     if (res > 0) {
         _PyDict_NotifyEvent(PyDict_EVENT_DELETED, mp, key, NULL);
-        delitem_common(mp, hash, ix, old_value);
+        delitem_common(mp, ix, old_value);
         return 1;
     } else {
         return 0;
@@ -3400,7 +3419,7 @@ _PyDict_Pop_KnownHash(PyDictObject *mp, PyObject *key, Py_hash_t hash,
 
     assert(old_value != NULL);
     _PyDict_NotifyEvent(PyDict_EVENT_DELETED, mp, key, NULL);
-    delitem_common(mp, hash, ix, Py_NewRef(old_value));
+    delitem_common(mp, ix, Py_NewRef(old_value));
 
     ASSERT_CONSISTENT(mp);
     if (result) {

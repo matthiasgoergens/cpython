@@ -252,6 +252,24 @@ class XMLRPCTestCase(unittest.TestCase):
                 '</struct></value></param></params>')
         self.assertRaises(ResponseError, xmlrpclib.loads, data)
 
+    def test_loads_malformed_struct(self):
+        ResponseError = xmlrpclib.ResponseError
+        template = ('<params><param><value><struct>%s'
+                    '</struct></value></param></params>')
+        # A member without a <name> must not yield a non-string key.
+        for key in ('<int>1</int>', '<double>1.5</double>',
+                    '<boolean>1</boolean>', '<nil/>',
+                    '<array><data></data></array>', '<struct></struct>'):
+            with self.subTest(key=key):
+                data = template % ('<member><value>%s</value>'
+                                   '<value><int>0</int></value></member>' % key)
+                self.assertRaises(ResponseError, xmlrpclib.loads, data)
+        # Well-formed structs are unaffected.
+        data = template % ('<member><name>a</name><value><int>1</int></value>'
+                           '</member><member><name>1</name><value>b</value>'
+                           '</member>')
+        self.assertEqual(xmlrpclib.loads(data), (({'a': 1, '1': 'b'},), None))
+
     def test_loads_nested_scalars(self):
         template = '<params><param><value>%s</value></param></params>'
         # CDATA splits 'ab' into two fragments so that joining them again

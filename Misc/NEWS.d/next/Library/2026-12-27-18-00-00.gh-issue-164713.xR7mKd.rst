@@ -1,0 +1,5 @@
+Malformed XML-RPC ``<struct>`` members no longer produce dictionaries with
+non-string keys. :func:`xmlrpc.client.loads` and the XML-RPC server now raise
+:exc:`xmlrpc.client.ResponseError` for a struct member whose name is not a
+string. Such structs could be used to build integer-keyed dictionaries with
+colliding hashes.

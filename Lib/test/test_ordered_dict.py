@@ -8,11 +8,12 @@ import re
 from random import randrange, shuffle
 import struct
 import sys
+import time
 import unittest
 import weakref
 from collections.abc import MutableMapping
 from test import mapping_tests, support
-from test.support import import_helper
+from test.support import import_helper, threading_helper
 
 
 py_coll = import_helper.import_fresh_module('collections',
@@ -968,6 +969,134 @@ class CPythonOrderedDictSideEffects:
         od[Original()] = None
         od[Trigger()] = 'value'
         self.assertEqual(list(od.values()), ['value'])
+
+    def test_issue142637_pop_reentrant_eq(self):
+        # gh-142637: pop() looks the key up more than once, and any of these
+        # lookups can change the dict or give another answer.
+        class Key:
+            def __hash__(self):
+                return 1
+        class Trigger:
+            def __hash__(self):
+                return 1
+            def __eq__(self, other):
+                nonlocal calls
+                calls += 1
+                if calls == last_equal + 1:
+                    if clear:
+                        od.clear()
+                    return clear
+                return True
+
+        for clear in False, True:
+            for last_equal in range(3):
+                for args in (), ('default',):
+                    with self.subTest(clear=clear, last_equal=last_equal,
+                                      args=args):
+                        calls = 0
+                        od = self.OrderedDict()
+                        od[Key()] = 'value'
+                        try:
+                            self.assertIn(od.pop(Trigger(), *args),
+                                          ('value', 'default'))
+                        except KeyError:
+                            self.assertEqual(args, ())
+                        self.assertEqual(list(od.keys()),
+                                         [] if clear else list(od))
+
+    def test_issue142637_clear_during_resize(self):
+        # gh-142637: when the dict was resized, all its keys are looked up.
+        class Key:
+            def __hash__(self):
+                return 1
+            def __eq__(self, other):
+                nonlocal armed
+                if armed and len(od) == size:
+                    armed = False
+                    od.clear()
+                return False
+
+        class Last:
+            def __hash__(self):
+                return 1
+
+        armed = False
+        for size in range(2, 40):
+            with self.subTest(size=size):
+                od = self.OrderedDict()
+                for i in range(size - 1):
+                    od[Key()] = i
+                armed = True
+                od[Last()] = 'last'
+                armed = False
+                od.clear()
+                od['a'] = 1
+                self.assertEqual(list(od.items()), [('a', 1)])
+
+    def test_issue142637_keys_at_same_address(self):
+        # gh-142637: the new keys of the dict can be where the old ones were.
+        class Key:
+            def __hash__(self):
+                return 1
+        class Trigger:
+            def __hash__(self):
+                return 1
+            def __eq__(self, other):
+                nonlocal armed
+                if armed:
+                    armed = False
+                    od.clear()
+                    dict.update(od, new)
+                return True
+
+        def delitem():
+            del od[Trigger()]
+
+        new = {Key(): None}
+        for operation in (delitem, lambda: od.pop(Trigger()),
+                          lambda: od.move_to_end(Trigger())):
+            armed = False
+            od = self.OrderedDict()
+            od[Key()] = None
+            armed = True
+            # OrderedDict doesn't know about the key that dict.update() added.
+            try:
+                operation()
+            except KeyError:
+                pass
+            self.assertFalse(armed)
+            self.assertEqual(list(od), [])
+
+    @threading_helper.requires_working_threading()
+    def test_issue142637_threads(self):
+        # gh-142637: another thread can change the dict during a lookup.
+        class Key:
+            def __init__(self, value):
+                self.value = value
+            def __hash__(self):
+                return 1
+            def __eq__(self, other):
+                time.sleep(0)       # let the other threads run
+                return self.value == other.value
+
+        def work():
+            for i in range(200):
+                key = Key(i % 5)
+                try:
+                    od[key] = i
+                    if i % 3 == 0:
+                        od.pop(key)
+                    if i % 3 == 1:
+                        od.move_to_end(key)
+                    if i % 7 == 0:
+                        od.clear()
+                except KeyError:
+                    pass
+
+        od = self.OrderedDict()
+        threading_helper.run_concurrently(work, nthreads=4)
+        od.clear()
+        self.assertEqual(list(od), [])
 
 
 @unittest.skipUnless(c_coll, 'requires the C version of the collections module')

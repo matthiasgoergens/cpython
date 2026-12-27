@@ -92,12 +92,11 @@ For adding nodes:
 
 For removing nodes:
 
-* _odict_clear_node(od, node, key, hash)
+* _odict_clear_node(od, key, hash)
 * _odict_clear_nodes(od, clear_each)
 
 Others:
 
-* _odict_find_node_hash(od, key, hash)
 * _odict_find_node(od, key)
 * _odict_keys_equal(od1, od2)
 
@@ -558,6 +557,16 @@ _odict_get_index_raw(PyODictObject *od, PyObject *key, Py_hash_t hash)
 
 #define ONE ((Py_ssize_t)1)
 
+/* Are od_fast_nodes and dk_entries in sync?  The address alone doesn't tell,
+   because new keys can get the memory of the old ones. */
+static inline int
+_odict_in_sync(PyODictObject *od)
+{
+    PyDictKeysObject *keys = ((PyDictObject *)od)->ma_keys;
+    return od->od_resize_sentinel == keys &&
+           od->od_fast_nodes_size == (ONE << keys->dk_log2_size);
+}
+
 /* Replace od->od_fast_nodes with a new table matching the size of dict's. */
 static int
 _odict_resize(PyODictObject *od)
@@ -565,9 +574,15 @@ _odict_resize(PyODictObject *od)
     _Py_CRITICAL_SECTION_ASSERT_OBJECT_LOCKED(od);
     Py_ssize_t size, i;
     _ODictNode **fast_nodes, *node;
+    PyDictKeysObject *keys;
+    size_t state;
+
+restart:
+    keys = ((PyDictObject *)od)->ma_keys;
+    state = od->od_state;
 
     /* Initialize a new "fast nodes" table. */
-    size = ONE << (((PyDictObject *)od)->ma_keys->dk_log2_size);
+    size = ONE << (keys->dk_log2_size);
     fast_nodes = PyMem_NEW(_ODictNode *, size);
     if (fast_nodes == NULL) {
         PyErr_NoMemory();
@@ -578,11 +593,19 @@ _odict_resize(PyODictObject *od)
 
     /* Copy the current nodes into the table. */
     _odict_FOREACH(od, node) {
-        i = _odict_get_index_raw(od, _odictnode_KEY(node),
-                                 _odictnode_HASH(node));
+        PyObject *key = Py_NewRef(_odictnode_KEY(node));
+        i = _odict_get_index_raw(od, key, _odictnode_HASH(node));
+        Py_DECREF(key);
         if (i < 0) {
             PyMem_Free(fast_nodes);
             return -1;
+        }
+        if (od->od_state != state ||
+            ((PyDictObject *)od)->ma_keys != keys ||
+            size != (ONE << (keys->dk_log2_size))) {
+            /* The __eq__ of another key changed od, so node may be gone. */
+            PyMem_Free(fast_nodes);
+            goto restart;
         }
         fast_nodes[i] = node;
     }
@@ -591,7 +614,7 @@ _odict_resize(PyODictObject *od)
     PyMem_Free(od->od_fast_nodes);
     od->od_fast_nodes = fast_nodes;
     od->od_fast_nodes_size = size;
-    od->od_resize_sentinel = ((PyDictObject *)od)->ma_keys;
+    od->od_resize_sentinel = keys;
     return 0;
 }
 
@@ -600,22 +623,18 @@ static Py_ssize_t
 _odict_get_index(PyODictObject *od, PyObject *key, Py_hash_t hash)
 {
     _Py_CRITICAL_SECTION_ASSERT_OBJECT_LOCKED(od);
-    PyDictKeysObject *keys;
 
     assert(key != NULL);
     for (;;) {
-        keys = ((PyDictObject *)od)->ma_keys;
-
         /* Ensure od_fast_nodes and dk_entries are in sync. */
-        if (od->od_resize_sentinel != keys ||
-            od->od_fast_nodes_size != (ONE << (keys->dk_log2_size))) {
+        if (!_odict_in_sync(od)) {
             int resize_res = _odict_resize(od);
             if (resize_res < 0)
                 return -1;
         }
 
         Py_ssize_t index = _odict_get_index_raw(od, key, hash);
-        if (index < 0 || keys == ((PyDictObject *)od)->ma_keys) {
+        if (index < 0 || _odict_in_sync(od)) {
             return index;
         }
         /* The keys were replaced while looking up the key, e.g. by a
@@ -625,21 +644,6 @@ _odict_get_index(PyODictObject *od, PyObject *key, Py_hash_t hash)
 }
 
 /* Returns NULL if there was some error or the key was not found. */
-static _ODictNode *
-_odict_find_node_hash(PyODictObject *od, PyObject *key, Py_hash_t hash)
-{
-    _Py_CRITICAL_SECTION_ASSERT_OBJECT_LOCKED(od);
-    Py_ssize_t index;
-
-    if (_odict_EMPTY(od))
-        return NULL;
-    index = _odict_get_index(od, key, hash);
-    if (index < 0)
-        return NULL;
-    assert(od->od_fast_nodes != NULL);
-    return od->od_fast_nodes[index];
-}
-
 static _ODictNode *
 _odict_find_node(PyODictObject *od, PyObject *key)
 {
@@ -767,13 +771,15 @@ _odict_remove_node(PyODictObject *od, _ODictNode *node)
 
    The same must be done for any other OrderedDict operations where
    we modify od_fast_nodes.
+
+   Return 1 if there was a node for the key, 0 if not and -1 on error.
 */
 static int
-_odict_clear_node(PyODictObject *od, _ODictNode *node, PyObject *key,
-                  Py_hash_t hash)
+_odict_clear_node(PyODictObject *od, PyObject *key, Py_hash_t hash)
 {
     _Py_CRITICAL_SECTION_ASSERT_OBJECT_LOCKED(od);
     Py_ssize_t i;
+    _ODictNode *node;
 
     assert(key != NULL);
     if (_odict_EMPTY(od)) {
@@ -786,9 +792,7 @@ _odict_clear_node(PyODictObject *od, _ODictNode *node, PyObject *key,
         return PyErr_Occurred() ? -1 : 0;
 
     assert(od->od_fast_nodes != NULL);
-    if (node == NULL)
-        node = od->od_fast_nodes[i];
-    assert(node == od->od_fast_nodes[i]);
+    node = od->od_fast_nodes[i];
     if (node == NULL) {
         /* Let later code decide if this is a KeyError. */
         return 0;
@@ -798,7 +802,7 @@ _odict_clear_node(PyODictObject *od, _ODictNode *node, PyObject *key,
     od->od_fast_nodes[i] = NULL;
     _odict_remove_node(od, node);
     _odictnode_DEALLOC(node);
-    return 0;
+    return 1;
 }
 
 static void
@@ -1059,7 +1063,6 @@ OrderedDict_setdefault_impl(PyODictObject *self, PyObject *key,
         if (result == NULL) {
             if (PyErr_Occurred())
                 return NULL;
-            assert(_odict_find_node(self, key) == NULL);
             if (PyODict_SetItem_LockHeld((PyObject *)self, key, default_value) >= 0) {
                 result = Py_NewRef(default_value);
             }
@@ -1093,22 +1096,15 @@ _odict_popkey_hash(PyObject *od, PyObject *key, PyObject *failobj,
     _Py_CRITICAL_SECTION_ASSERT_OBJECT_LOCKED(od);
 
     PyObject *value = NULL;
-    _ODictNode *node = _odict_find_node_hash(_PyODictObject_CAST(od), key, hash);
-    if (node != NULL) {
-        /* Pop the node first to avoid a possible dict resize (due to
-           eval loop reentrancy) and complications due to hash collision
-           resolution. */
-        int res = _odict_clear_node(_PyODictObject_CAST(od), node, key, hash);
-        if (res < 0) {
-            goto done;
-        }
+    /* Pop the node first to avoid a possible dict resize (due to
+       eval loop reentrancy) and complications due to hash collision
+       resolution. */
+    int res = _odict_clear_node(_PyODictObject_CAST(od), key, hash);
+    if (res > 0) {
         /* Now delete the value from the dict. */
-        if (_PyDict_Pop_KnownHash((PyDictObject *)od, key, hash,
-                                  &value) == 0) {
-            value = Py_NewRef(failobj);
-        }
+        res = _PyDict_Pop_KnownHash((PyDictObject *)od, key, hash, &value);
     }
-    else if (value == NULL && !PyErr_Occurred()) {
+    if (res == 0) {
         /* Apply the fallback value, if necessary. */
         if (failobj) {
             value = Py_NewRef(failobj);
@@ -1117,8 +1113,6 @@ _odict_popkey_hash(PyObject *od, PyObject *key, PyObject *failobj,
             _PyErr_SetKeyError(key);
         }
     }
-done:
-
     return value;
 }
 
@@ -1692,7 +1686,7 @@ PyODict_DelItem_LockHeld(PyObject *od, PyObject *key)
     Py_hash_t hash = PyObject_Hash(key);
     if (hash == -1)
         return -1;
-    res = _odict_clear_node(_PyODictObject_CAST(od), NULL, key, hash);
+    res = _odict_clear_node(_PyODictObject_CAST(od), key, hash);
     if (res < 0)
         return -1;
     return _PyDict_DelItem_KnownHash_LockHeld(od, key, hash);

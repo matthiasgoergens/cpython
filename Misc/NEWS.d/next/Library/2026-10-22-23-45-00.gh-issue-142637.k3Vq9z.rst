@@ -1,3 +1,4 @@
-Fix a use-after-free in :class:`collections.OrderedDict` when a key's
-:meth:`~object.__eq__` method clears the dictionary during a lookup, for
-example in ``del od[key]``, :meth:`!pop` and :meth:`!move_to_end`.
+Fix crashes in :class:`collections.OrderedDict` when it is changed while it
+looks up a key, by the key's :meth:`~object.__eq__` method or by another
+thread, and when :meth:`!__eq__` gives inconsistent answers during
+:meth:`!pop`.

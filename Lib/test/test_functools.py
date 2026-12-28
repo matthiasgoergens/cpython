@@ -6,6 +6,7 @@ import collections.abc
 import copy
 from itertools import permutations
 import pickle
+import random
 from random import choice
 import re
 import sys
@@ -1981,6 +1982,36 @@ class TestLRU:
         for attr in self.module.WRAPPER_ASSIGNMENTS:
             self.assertEqual(getattr(g, attr), getattr(f, attr))
 
+    def test_lru_cache_order(self):
+        # Compare with a simple model.  Most calls are hits, so the cache often
+        # runs out of free entries without evicting anything.
+        rng = random.Random(164740)
+        for maxsize in 1, 2, 3, 5, 6, 10, 11, 85, 86, 200:
+            for kind in 'int', 'str', 'both':
+                with self.subTest(maxsize=maxsize, kind=kind):
+                    calls = []
+                    f = self.module.lru_cache(maxsize)(calls.append)
+                    model = []
+                    keys = list(range(0, 8 * maxsize, 8))
+                    if kind != 'int':
+                        keys = [str(k) for k in keys]
+                    for i in range(3000):
+                        if kind == 'both' and i == 1500:
+                            keys[::2] = range(len(keys[::2]))
+                        if rng.random() < 0.02:
+                            key = i * 8 + 1 if kind == 'int' else f'new {i}'
+                        else:
+                            key = rng.choice(keys)
+                        calls.clear()
+                        f(key)
+                        self.assertEqual(calls, [] if key in model else [key])
+                        if key in model:
+                            model.remove(key)
+                        elif len(model) == maxsize:
+                            del model[0]
+                        model.append(key)
+                        self.assertEqual(f.cache_info().currsize, len(model))
+
     @threading_helper.requires_working_threading()
     def test_lru_cache_threaded(self):
         n, m = 5, 11
@@ -2288,6 +2319,143 @@ class TestLRUPy(TestLRU, unittest.TestCase):
 
 @unittest.skipUnless(c_functools, 'requires the C _functools module')
 class TestLRUC(TestLRU, unittest.TestCase):
+
+    def test_lru_cache_eviction_without_eq(self):
+        # gh-164740: finding the oldest entry needs no comparison.
+        class Key:
+            def __hash__(self):
+                return 1
+            def __eq__(self, other):
+                nonlocal comparisons
+                comparisons += 1
+                return False
+
+        comparisons = 0
+        a, b = Key(), Key()
+        f = self.module.lru_cache(maxsize=2)(lambda x: [x])
+        f(a)
+        f(b)
+        f(a)    # so b goes first, but a comes first in the hash table
+        comparisons = 0
+        f(0)
+        self.assertEqual(comparisons, 0)
+        self.assertEqual(f.cache_info().currsize, 2)
+
+    def test_lru_cache_reentrant_insertion(self):
+        # gh-164740: while a new result is being added to the cache, it takes
+        # the place of an old one, whose __del__ calls the function again and
+        # finds the new entry.  This needs an inconsistent __eq__.
+        class Key:
+            def __init__(self, name):
+                self.name = name
+            def __hash__(self):
+                return 1
+            def __eq__(self, other):
+                nonlocal count
+                pair = self.name + other.name
+                if pair == 'BF' and f.cache_info().currsize == 1:
+                    f(G)
+                if pair == 'BG':
+                    count += 1
+                    return count == 3
+                return pair in equal
+
+        class Result:
+            def __init__(self, name):
+                self.name = name
+            def __del__(self):
+                if self.name == 'C':
+                    f(B)
+
+        @self.module.lru_cache(maxsize=2)
+        def f(key):
+            return Result(key.name)
+
+        A, B, C, D, E, F, G = map(Key, 'ABCDEFG')
+        equal = set()
+        count = 0
+        f(A); f(B); f(A)
+        equal |= {'AB', 'CA'}
+        f(C); f(D); f(E); f(F)
+        for key in A, B, C, D, E, F, G:
+            self.assertIsInstance(f(key), Result)
+        f.cache_clear()
+        self.assertEqual(f.cache_info().currsize, 0)
+
+    def test_lru_cache_changes_during_lookup(self):
+        # gh-164740: a key's __eq__ changes the cache while a key is being
+        # looked up, in the same thread or in another one.
+        class Key:
+            def __init__(self, value):
+                self.value = value
+            def __hash__(self):
+                return 1
+            def __eq__(self, other):
+                nonlocal action
+                if action is not None:
+                    action, call = None, action
+                    call()
+                return self.value == other.value
+
+        def hit():
+            f(b)
+        def evict():
+            for i in range(10):
+                f(i)
+        def clear():
+            f.cache_clear()
+            keep.append([(i, i) for i in range(5000)])
+        def refill():
+            f.cache_clear()
+            f(c)
+            f(b)
+            f(a)
+        def in_thread(call):
+            def run():
+                thread = threading.Thread(target=call)
+                thread.start()
+                thread.join()
+            return run
+
+        keep = []
+        actions = [hit, evict, clear, refill]
+        if threading_helper.can_start_thread:
+            actions += [in_thread(call) for call in actions]
+        for maxsize in 1, 2, 3, 6, 100:
+            for call in actions:
+                with self.subTest(maxsize=maxsize, call=call):
+                    f = self.module.lru_cache(maxsize)(lambda x: [x])
+                    action = None
+                    a, b, c = map(Key, 'abc')
+                    for x in a, b, c:
+                        f(x)
+                    for name in 'c', 'a', 'd', 'e':
+                        action = call
+                        self.assertEqual(f(Key(name))[0].value, name)
+                        self.assertIsNone(action)
+                        self.assertLessEqual(f.cache_info().currsize, maxsize)
+                        self.assertIs(f(b), f(b))
+                    f.cache_clear()
+                    self.assertEqual(f.cache_info().currsize, 0)
+
+    @support.cpython_only
+    def test_lru_cache_hit_without_memory(self):
+        # A hit succeeds even if there is no memory to reorder the entries.
+        _testcapi = import_helper.import_module('_testcapi')
+        for maxsize in 3, 100:
+            f = self.module.lru_cache(maxsize)(lambda x: [x])
+            keys = range(maxsize)
+            values = [f(k) for k in keys]
+            for _ in range(20):
+                for k in keys:
+                    _testcapi.set_nomemory(0)
+                    try:
+                        value = f(k)
+                    finally:
+                        _testcapi.remove_mem_hooks()
+                    self.assertIs(value, values[k])
+            self.assertEqual(f.cache_info().misses, maxsize)
+
     if c_functools:
         module = c_functools
         cached_func = c_cached_func,

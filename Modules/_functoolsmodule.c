@@ -30,7 +30,6 @@ typedef struct _functools_state {
     PyObject *placeholder;  // strong reference (singleton)
     PyTypeObject *partial_type;
     PyTypeObject *keyobject_type;
-    PyTypeObject *lru_list_elem_type;
 } _functools_state;
 
 static inline _functools_state *
@@ -1084,76 +1083,256 @@ Fail:
 
 /* lru_cache object **********************************************************/
 
-/* There are four principal algorithmic differences from the pure python version:
+/* There are three principal algorithmic differences from the pure python
+   version:
 
    1). The C version relies on the GIL instead of having its own reentrant lock.
 
-   2). The prev/next link fields use borrowed references.
+   2). The C version has no linked list of objects.  A bounded cache has a table
+       of its own, see below.
 
-   3). For a full cache, the pure python version rotates the location of the
-       root entry so that it never has to move individual links and it can
-       limit updates to just the key and result fields.  However, in the C
-       version, links are temporarily removed while the cache dict updates are
-       occurring. Afterwards, they are appended or prepended back into the
-       doubly-linked lists.
-
-   4)  In the Python version, the _HashSeq class is used to prevent __hash__
+   3). In the Python version, the _HashSeq class is used to prevent __hash__
        from being called more than once.  In the C version, the "known hash"
-       variants of dictionary calls as used to the same effect.
+       variants of dictionary calls are used to the same effect.
 
 */
 
-struct lru_list_elem;
 struct lru_cache_object;
 
-typedef struct lru_list_elem {
-    PyObject_HEAD
-    struct lru_list_elem *prev, *next;  /* borrowed links */
+/* The table of a bounded cache.  The entries are in one array, and index is a
+ * hash table of entry numbers with linear probing.  Both are in one block of
+ * memory.
+ *
+ * The entries are in a circular doubly linked list, by their numbers, from the
+ * least to the most recently used one.  entries[0] is not a real entry but the
+ * root of the list, so that adding and removing need no branches.  A cache that
+ * is full reuses the entry it evicts, so nothing is ever moved.
+ */
+typedef struct {
     Py_hash_t hash;
-    PyObject *key, *result;
-} lru_list_elem;
+    PyObject *key;
+    PyObject *result;
+    int32_t prev, next;
+} lru_entry;
 
-#define lru_list_elem_CAST(op)  ((lru_list_elem *)(op))
+typedef struct {
+    lru_entry *entries;         /* NULL as long as the cache is empty */
+    int32_t *index;             /* entry number or -1 */
+    Py_ssize_t used;            /* number of cached results */
+    Py_ssize_t capacity;        /* length of entries, without the root */
+    uint64_t changes;           /* counts changes that can move an index */
+    uint8_t shift;              /* 64 - log2(length of index) */
+} lru_table;
 
-static void
-lru_list_elem_dealloc(PyObject *op)
+static inline size_t
+table_mask(lru_table *t)
 {
-    lru_list_elem *link = lru_list_elem_CAST(op);
-    PyTypeObject *tp = Py_TYPE(link);
-    Py_XDECREF(link->key);
-    Py_XDECREF(link->result);
-    tp->tp_free(link);
-    Py_DECREF(tp);
+    return ((size_t)1 << (64 - t->shift)) - 1;
 }
 
-static PyType_Slot lru_list_elem_type_slots[] = {
-    {Py_tp_dealloc, lru_list_elem_dealloc},
-    {0, 0}
-};
+static inline size_t
+table_home(lru_table *t, Py_hash_t hash)
+{
+    return (size_t)(((uint64_t)hash * UINT64_C(0x9E3779B97F4A7C15)) >> t->shift);
+}
 
-static PyType_Spec lru_list_elem_type_spec = {
-    .name = "functools._lru_list_elem",
-    .basicsize = sizeof(lru_list_elem),
-    .flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_DISALLOW_INSTANTIATION |
-             Py_TPFLAGS_IMMUTABLETYPE,
-    .slots = lru_list_elem_type_slots
-};
+/* Find a key.  Return 1 and its slot in the index, 0 if it is missing, or -1
+ * if __eq__ failed.  This is the only function here that runs other code. */
+static int
+table_lookup(lru_table *t, PyObject *key, Py_hash_t hash, size_t *slot)
+{
+restart:
+    if (t->entries == NULL) {
+        return 0;
+    }
+    size_t mask = table_mask(t);
+    for (size_t i = table_home(t, hash); t->index[i] >= 0; i = (i + 1) & mask) {
+        lru_entry *e = &t->entries[t->index[i]];
+        if (e->key == key) {
+            *slot = i;
+            return 1;
+        }
+        if (e->hash != hash) {
+            continue;
+        }
+        PyObject *startkey = Py_NewRef(e->key);
+        uint64_t changes = t->changes;
+        int cmp = PyObject_RichCompareBool(startkey, key, Py_EQ);
+        Py_DECREF(startkey);
+        if (cmp < 0) {
+            return -1;
+        }
+        if (t->changes != changes) {
+            goto restart;
+        }
+        if (cmp > 0) {
+            *slot = i;
+            return 1;
+        }
+    }
+    return 0;
+}
 
+static inline void
+table_insert_index(lru_table *t, Py_hash_t hash, int32_t ix)
+{
+    size_t mask = table_mask(t);
+    size_t i = table_home(t, hash);
+    while (t->index[i] >= 0) {
+        i = (i + 1) & mask;
+    }
+    t->index[i] = ix;
+}
+
+/* Remove an entry from the index and close the gap. */
+static void
+table_delete_index(lru_table *t, int32_t ix)
+{
+    size_t mask = table_mask(t);
+    size_t i = table_home(t, t->entries[ix].hash);
+    while (t->index[i] != ix) {
+        assert(t->index[i] >= 0);
+        i = (i + 1) & mask;
+    }
+    size_t j = i;
+    for (;;) {
+        j = (j + 1) & mask;
+        ix = t->index[j];
+        if (ix < 0) {
+            break;
+        }
+        size_t home = table_home(t, t->entries[ix].hash);
+        /* Can the index at j go to i, or is that before its home? */
+        if (((j - home) & mask) >= ((j - i) & mask)) {
+            t->index[i] = ix;
+            i = j;
+        }
+    }
+    t->index[i] = -1;
+    t->changes++;
+}
+
+static inline void
+table_unlink(lru_table *t, int32_t ix)
+{
+    lru_entry *e = &t->entries[ix];
+    t->entries[e->prev].next = e->next;
+    t->entries[e->next].prev = e->prev;
+}
+
+/* Make an entry the most recently used one. */
+static inline void
+table_link_last(lru_table *t, int32_t ix)
+{
+    lru_entry *root = &t->entries[0];
+    lru_entry *e = &t->entries[ix];
+    e->prev = root->prev;
+    e->next = 0;
+    t->entries[root->prev].next = ix;
+    root->prev = ix;
+}
+
+/* Move everything to a new table for the given number of entries. */
+static int
+table_resize(lru_table *t, Py_ssize_t capacity)
+{
+    assert(capacity > t->used);
+    if (capacity > INT32_MAX / 2) {
+        PyErr_NoMemory();
+        return -1;
+    }
+    /* At most half of the slots are used. */
+    int log2_slots = 3;
+    while ((Py_ssize_t)1 << log2_slots < 2 * capacity) {
+        log2_slots++;
+    }
+    size_t index_size = sizeof(int32_t) << log2_slots;
+    lru_entry *entries = PyMem_Malloc((capacity + 1) * sizeof(lru_entry)
+                                      + index_size);
+    if (entries == NULL) {
+        PyErr_NoMemory();
+        return -1;
+    }
+    if (t->entries != NULL) {
+        memcpy(entries, t->entries, (t->used + 1) * sizeof(lru_entry));
+        PyMem_Free(t->entries);
+    }
+    else {
+        memset(entries, 0, sizeof(lru_entry));
+    }
+    t->entries = entries;
+    t->index = (int32_t *)(entries + capacity + 1);
+    t->capacity = capacity;
+    t->shift = (uint8_t)(64 - log2_slots);
+    t->changes++;
+    memset(t->index, 0xff, index_size);
+    for (Py_ssize_t i = 1; i <= t->used; i++) {
+        table_insert_index(t, entries[i].hash, (int32_t)i);
+    }
+    return 0;
+}
+
+/* Add a key that is missing.  If the cache is full, evict the least recently
+ * used entry and pass its references to the caller. */
+static int
+table_add(lru_table *t, Py_ssize_t maxsize, PyObject *key, Py_hash_t hash,
+          PyObject *result, PyObject **oldkey, PyObject **oldresult)
+{
+    int32_t ix;
+    if (t->used >= maxsize) {
+        ix = t->entries[0].next;
+        *oldkey = t->entries[ix].key;
+        *oldresult = t->entries[ix].result;
+        table_delete_index(t, ix);
+        table_unlink(t, ix);
+    }
+    else {
+        if (t->used == t->capacity
+            && table_resize(t, Py_MIN(2 * t->used + 4, maxsize)) < 0)
+        {
+            return -1;
+        }
+        ix = (int32_t)++t->used;
+    }
+    lru_entry *e = &t->entries[ix];
+    e->hash = hash;
+    e->key = Py_NewRef(key);
+    e->result = Py_NewRef(result);
+    table_insert_index(t, hash, ix);
+    table_link_last(t, ix);
+    return 0;
+}
+
+static void
+table_clear(lru_table *t)
+{
+    lru_entry *entries = t->entries;
+    Py_ssize_t n = t->used;
+    uint64_t changes = t->changes + 1;
+    memset(t, 0, sizeof(*t));
+    t->changes = changes;
+    /* This can run arbitrary code, which finds an empty table. */
+    for (Py_ssize_t i = 1; i <= n; i++) {
+        Py_DECREF(entries[i].key);
+        Py_DECREF(entries[i].result);
+    }
+    PyMem_Free(entries);
+}
 
 typedef PyObject *(*lru_cache_ternaryfunc)(struct lru_cache_object *, PyObject *, PyObject *);
 
 typedef struct lru_cache_object {
-    lru_list_elem root;  /* includes PyObject_HEAD */
+    PyObject_HEAD
     lru_cache_ternaryfunc wrapper;
     int typed;
-    PyObject *cache;
+    PyObject *cache;    /* a dict for an unbounded cache, otherwise NULL */
+    lru_table table;    /* for a bounded cache */
     Py_ssize_t hits;
     PyObject *func;
     Py_ssize_t maxsize;
     Py_ssize_t misses;
     /* the kwd_mark is used delimit args and keywords in the cache keys */
     PyObject *kwd_mark;
-    PyTypeObject *lru_list_elem_type;
     PyObject *cache_info_type;
     PyObject *dict;
     PyObject *weakreflist;
@@ -1272,64 +1451,13 @@ infinite_lru_cache_wrapper(lru_cache_object *self, PyObject *args, PyObject *kwd
     return result;
 }
 
-static void
-lru_cache_extract_link(lru_list_elem *link)
-{
-    lru_list_elem *link_prev = link->prev;
-    lru_list_elem *link_next = link->next;
-    link_prev->next = link->next;
-    link_next->prev = link->prev;
-}
-
-static void
-lru_cache_append_link(lru_cache_object *self, lru_list_elem *link)
-{
-    lru_list_elem *root = &self->root;
-    lru_list_elem *last = root->prev;
-    last->next = root->prev = link;
-    link->prev = last;
-    link->next = root;
-}
-
-static void
-lru_cache_prepend_link(lru_cache_object *self, lru_list_elem *link)
-{
-    lru_list_elem *root = &self->root;
-    lru_list_elem *first = root->next;
-    first->prev = root->next = link;
-    link->prev = root;
-    link->next = first;
-}
-
 /* General note on reentrancy:
 
-   There are four dictionary calls in the bounded_lru_cache_wrapper():
-   1) The initial check for a cache match.  2) The post user-function
-   check for a cache match.  3) The deletion of the oldest entry.
-   4) The addition of the newest entry.
-
-   In all four calls, we have a known hash which lets use avoid a call
-   to __hash__().  That leaves only __eq__ as a possible source of a
-   reentrant call.
-
-   The __eq__ method call is always made for a cache hit (dict access #1).
-   Accordingly, we have make sure not modify the cache state prior to
-   this call.
-
-   The __eq__ method call is never made for the deletion (dict access #3)
-   because it is an identity match.
-
-   For the other two accesses (#2 and #4), calls to __eq__ only occur
-   when some other entry happens to have an exactly matching hash (all
-   64-bits).  Though rare, this can happen, so we have to make sure to
-   either call it at the top of its code path before any cache
-   state modifications (dict access #2) or be prepared to restore
-   invariants at the end of the code path (dict access #4).
-
-   Another possible source of reentrancy is a decref which can trigger
-   arbitrary code execution.  To make the code easier to reason about,
-   the decrefs are deferred to the end of the each possible code path
-   so that we know the cache is a consistent state.
+   Only table_lookup() can call __eq__, and with it run a reentrant call or let
+   another thread have its turn.  It finds the cache in a consistent state and
+   starts again if the table changed in a way that matters.  All other table
+   functions run to the end without calling anything, and the decrefs come last
+   in each possible code path.
  */
 
 static int
@@ -1337,8 +1465,6 @@ bounded_lru_cache_get_lock_held(lru_cache_object *self, PyObject *args, PyObject
                                 PyObject **result, PyObject **key, Py_hash_t *hash)
 {
     _Py_CRITICAL_SECTION_ASSERT_OBJECT_LOCKED(self);
-    lru_list_elem *link;
-
     PyObject *key_ = *key = lru_cache_make_key(self->kwd_mark, args, kwds, self->typed);
     if (!key_)
         return -1;
@@ -1347,15 +1473,15 @@ bounded_lru_cache_get_lock_held(lru_cache_object *self, PyObject *args, PyObject
         Py_DECREF(key_);  /* dead reference left in *key, is not used */
         return -1;
     }
-    int res = _PyDict_GetItemRef_KnownHash_LockHeld((PyDictObject *)self->cache, key_, hash_,
-                                                    (PyObject **)&link);
+    lru_table *t = &self->table;
+    size_t slot;
+    int res = table_lookup(t, key_, hash_, &slot);
     if (res > 0) {
-        lru_cache_extract_link(link);
-        lru_cache_append_link(self, link);
-        *result = link->result;
+        int32_t ix = t->index[slot];
+        *result = Py_NewRef(t->entries[ix].result);
+        table_unlink(t, ix);
+        table_link_last(t, ix);
         FT_ATOMIC_ADD_SSIZE_RELAXED(self->hits, 1);
-        Py_INCREF(link->result);
-        Py_DECREF(link);
         Py_DECREF(key_);
         return 1;
     }
@@ -1372,144 +1498,33 @@ bounded_lru_cache_update_lock_held(lru_cache_object *self,
                                    PyObject *result, PyObject *key, Py_hash_t hash)
 {
     _Py_CRITICAL_SECTION_ASSERT_OBJECT_LOCKED(self);
-    lru_list_elem *link;
-    PyObject *testresult;
-    int res;
 
     if (!result) {
         Py_DECREF(key);
         return NULL;
     }
-    res = _PyDict_GetItemRef_KnownHash_LockHeld((PyDictObject *)self->cache, key, hash,
-                                                &testresult);
-    if (res > 0) {
-        /* Getting here means that this same key was added to the cache
-           during the PyObject_Call().  Since the link update is already
-           done, we need only return the computed result. */
-        Py_DECREF(testresult);
-        Py_DECREF(key);
-        return result;
-    }
-    if (res < 0) {
-        /* This is an unusual case since this same lookup
-           did not previously trigger an error during lookup.
-           Treat it the same as an error in user function
-           and return with the error set. */
-        Py_DECREF(key);
-        Py_DECREF(result);
-        return NULL;
-    }
-    /* This is the normal case.  The new key wasn't found before
-       user function call and it is still not there.  So we
-       proceed normally and update the cache with the new result. */
 
-    assert(self->maxsize > 0);
-    if (PyDict_GET_SIZE(self->cache) < self->maxsize ||
-        self->root.next == &self->root)
-    {
-        /* Cache is not full, so put the result in a new link */
-        link = (lru_list_elem *)PyObject_New(lru_list_elem,
-                                             self->lru_list_elem_type);
-        if (link == NULL) {
-            Py_DECREF(key);
-            Py_DECREF(result);
-            return NULL;
-        }
-
-        link->hash = hash;
-        link->key = key;
-        link->result = result;
-        /* What is really needed here is a SetItem variant with a "no clobber"
-           option.  If the __eq__ call triggers a reentrant call that adds
-           this same key, then this setitem call will update the cache dict
-           with this new link, leaving the old link as an orphan (i.e. not
-           having a cache dict entry that refers to it). */
-        if (_PyDict_SetItem_KnownHash_LockHeld((PyDictObject *)self->cache, key,
-                                               (PyObject *)link, hash) < 0) {
-            Py_DECREF(link);
-            return NULL;
-        }
-        lru_cache_append_link(self, link);
-        return Py_NewRef(result);
-    }
-    /* Since the cache is full, we need to evict an old key and add
-       a new key.  Rather than free the old link and allocate a new
-       one, we reuse the link for the new key and result and move it
-       to front of the cache to mark it as recently used.
-
-       We try to assure all code paths (including errors) leave all
-       of the links in place.  Either the link is successfully
-       updated and moved or it is restored to its old position.
-       However if an unrecoverable error is found, it doesn't
-       make sense to reinsert the link, so we leave it out
-       and the cache will no longer register as full.
-    */
-    PyObject *oldkey, *oldresult, *popresult;
-
-    /* Extract the oldest item. */
-    assert(self->root.next != &self->root);
-    link = self->root.next;
-    lru_cache_extract_link(link);
-    /* Remove it from the cache.
-       The cache dict holds one reference to the link.
-       We created one other reference when the link was created.
-       The linked list only has borrowed references. */
-    res = _PyDict_Pop_KnownHash((PyDictObject*)self->cache, link->key,
-                                link->hash, &popresult);
-    if (res < 0) {
-        /* An error arose while trying to remove the oldest key (the one
-           being evicted) from the cache.  We restore the link to its
-           original position as the oldest link.  Then we allow the
-           error propagate upward; treating it the same as an error
-           arising in the user function. */
-        lru_cache_prepend_link(self, link);
-        Py_DECREF(key);
-        Py_DECREF(result);
-        return NULL;
-    }
+    /* If this same key was added to the cache during the PyObject_Call(), this
+       leaves the cache alone, and we need only return the computed result. */
+    PyObject *oldkey = NULL, *oldresult = NULL;
+    lru_table *t = &self->table;
+    size_t slot;
+    int res = table_lookup(t, key, hash, &slot);
     if (res == 0) {
-        /* Getting here means that the user function call or another
-           thread has already removed the old key from the dictionary.
-           This link is now an orphan.  Since we don't want to leave the
-           cache in an inconsistent state, we don't restore the link. */
-        assert(popresult == NULL);
-        Py_DECREF(link);
-        Py_DECREF(key);
-        return result;
+        res = table_add(t, self->maxsize, key, hash, result,
+                        &oldkey, &oldresult);
     }
-
-    /* Keep a reference to the old key and old result to prevent their
-       ref counts from going to zero during the update. That will
-       prevent potentially arbitrary object clean-up code (i.e. __del__)
-       from running while we're still adjusting the links. */
-    assert(popresult != NULL);
-    oldkey = link->key;
-    oldresult = link->result;
-
-    link->hash = hash;
-    link->key = key;
-    link->result = result;
-    /* Note:  The link is being added to the cache dict without the
-       prev and next fields set to valid values.   We have to wait
-       for successful insertion in the cache dict before adding the
-       link to the linked list.  Otherwise, the potentially reentrant
-       __eq__ call could cause the then orphan link to be visited. */
-    if (_PyDict_SetItem_KnownHash_LockHeld((PyDictObject *)self->cache, key,
-                                           (PyObject *)link, hash) < 0) {
-        /* Somehow the cache dict update failed.  We no longer can
-           restore the old link.  Let the error propagate upward and
-           leave the cache short one link. */
-        Py_DECREF(popresult);
-        Py_DECREF(link);
-        Py_DECREF(oldkey);
-        Py_DECREF(oldresult);
+    if (res < 0) {
+        /* Treat an error in __eq__ or a lack of memory the same as an error in
+           the user function.  Nothing has been evicted. */
+        Py_DECREF(key);
+        Py_DECREF(result);
         return NULL;
     }
-    lru_cache_append_link(self, link);
-    Py_INCREF(result); /* for return */
-    Py_DECREF(popresult);
-    Py_DECREF(oldkey);
-    Py_DECREF(oldresult);
+    /* From here on, arbitrary code can run. */
+    Py_DECREF(key);
+    Py_XDECREF(oldkey);
+    Py_XDECREF(oldresult);
     return result;
 }
 
@@ -1534,10 +1549,8 @@ bounded_lru_cache_wrapper(lru_cache_object *self, PyObject *args, PyObject *kwds
     result = PyObject_Call(self->func, args, kwds);
 
     Py_BEGIN_CRITICAL_SECTION(self);
-    /* Note:  key will be stolen in the below function, and
-       result may be stolen or sometimes re-returned as a passthrough.
-       Treat both as being stolen.
-     */
+    /* Note:  the below function steals key, and either returns result or
+       steals it. */
     result = bounded_lru_cache_update_lock_held(self, result, key, hash);
     Py_END_CRITICAL_SECTION();
 
@@ -1594,17 +1607,20 @@ lru_cache_new(PyTypeObject *type, PyObject *args, PyObject *kw)
         return NULL;
     }
 
-    if (!(cachedict = PyDict_New()))
-        return NULL;
+    cachedict = NULL;
+    if (wrapper == infinite_lru_cache_wrapper) {
+        cachedict = PyDict_New();
+        if (cachedict == NULL) {
+            return NULL;
+        }
+    }
 
     obj = (lru_cache_object *)type->tp_alloc(type, 0);
     if (obj == NULL) {
-        Py_DECREF(cachedict);
+        Py_XDECREF(cachedict);
         return NULL;
     }
 
-    obj->root.prev = &obj->root;
-    obj->root.next = &obj->root;
     obj->wrapper = wrapper;
     obj->typed = typed;
     obj->cache = cachedict;
@@ -1612,46 +1628,22 @@ lru_cache_new(PyTypeObject *type, PyObject *args, PyObject *kw)
     obj->misses = obj->hits = 0;
     obj->maxsize = maxsize;
     obj->kwd_mark = Py_NewRef(state->kwd_mark);
-    obj->lru_list_elem_type = (PyTypeObject*)Py_NewRef(state->lru_list_elem_type);
     obj->cache_info_type = Py_NewRef(cache_info_type);
     obj->dict = NULL;
     obj->weakreflist = NULL;
     return (PyObject *)obj;
 }
 
-static lru_list_elem *
-lru_cache_unlink_list(lru_cache_object *self)
-{
-    lru_list_elem *root = &self->root;
-    lru_list_elem *link = root->next;
-    if (link == root)
-        return NULL;
-    root->prev->next = NULL;
-    root->next = root->prev = root;
-    return link;
-}
-
-static void
-lru_cache_clear_list(lru_list_elem *link)
-{
-    while (link != NULL) {
-        lru_list_elem *next = link->next;
-        Py_SETREF(link, next);
-    }
-}
-
 static int
 lru_cache_tp_clear(PyObject *op)
 {
     lru_cache_object *self = lru_cache_object_CAST(op);
-    lru_list_elem *list = lru_cache_unlink_list(self);
+    table_clear(&self->table);
     Py_CLEAR(self->cache);
     Py_CLEAR(self->func);
     Py_CLEAR(self->kwd_mark);
-    Py_CLEAR(self->lru_list_elem_type);
     Py_CLEAR(self->cache_info_type);
     Py_CLEAR(self->dict);
-    lru_cache_clear_list(list);
     return 0;
 }
 
@@ -1710,7 +1702,7 @@ _functools__lru_cache_wrapper_cache_info_impl(PyObject *self)
                                  FT_ATOMIC_LOAD_SSIZE_RELAXED(_self->hits),
                                  FT_ATOMIC_LOAD_SSIZE_RELAXED(_self->misses),
                                  _self->maxsize,
-                                 PyDict_GET_SIZE(_self->cache));
+                                 _self->table.used);
 }
 
 /*[clinic input]
@@ -1725,17 +1717,12 @@ _functools__lru_cache_wrapper_cache_clear_impl(PyObject *self)
 /*[clinic end generated code: output=58423b35efc3e381 input=dfa33acbecf8b4b2]*/
 {
     lru_cache_object *_self = (lru_cache_object *) self;
-    lru_list_elem *list = lru_cache_unlink_list(_self);
     FT_ATOMIC_STORE_SSIZE_RELAXED(_self->hits, 0);
     FT_ATOMIC_STORE_SSIZE_RELAXED(_self->misses, 0);
-    if (_self->wrapper == bounded_lru_cache_wrapper) {
-        /* The critical section on the lru cache itself protects the dictionary
-           for bounded_lru_cache instances. */
-        _PyDict_Clear_LockHeld(_self->cache);
-    } else {
+    table_clear(&_self->table);
+    if (_self->cache != NULL) {
         PyDict_Clear(_self->cache);
     }
-    lru_cache_clear_list(list);
     Py_RETURN_NONE;
 }
 
@@ -1779,18 +1766,13 @@ lru_cache_tp_traverse(PyObject *op, visitproc visit, void *arg)
 {
     lru_cache_object *self = lru_cache_object_CAST(op);
     Py_VISIT(Py_TYPE(self));
-    lru_list_elem *link = self->root.next;
-    while (link != &self->root) {
-        lru_list_elem *next = link->next;
-        Py_VISIT(link->key);
-        Py_VISIT(link->result);
-        Py_VISIT(Py_TYPE(link));
-        link = next;
-    }
     Py_VISIT(self->cache);
+    for (Py_ssize_t i = 1; i <= self->table.used; i++) {
+        Py_VISIT(self->table.entries[i].key);
+        Py_VISIT(self->table.entries[i].result);
+    }
     Py_VISIT(self->func);
     Py_VISIT(self->kwd_mark);
-    Py_VISIT(self->lru_list_elem_type);
     Py_VISIT(self->cache_info_type);
     Py_VISIT(self->dict);
     return 0;
@@ -1916,14 +1898,6 @@ _functools_exec(PyObject *module)
     // keyobject_type is used only internally.
     // So we don't expose it in module namespace.
 
-    state->lru_list_elem_type = (PyTypeObject *)PyType_FromModuleAndSpec(
-        module, &lru_list_elem_type_spec, NULL);
-    if (state->lru_list_elem_type == NULL) {
-        return -1;
-    }
-    // lru_list_elem is used only in _lru_cache_wrapper.
-    // So we don't expose it in module namespace.
-
     return 0;
 }
 
@@ -1935,7 +1909,6 @@ _functools_traverse(PyObject *module, visitproc visit, void *arg)
     Py_VISIT(state->placeholder);
     Py_VISIT(state->partial_type);
     Py_VISIT(state->keyobject_type);
-    Py_VISIT(state->lru_list_elem_type);
     return 0;
 }
 
@@ -1947,7 +1920,6 @@ _functools_clear(PyObject *module)
     Py_CLEAR(state->placeholder);
     Py_CLEAR(state->partial_type);
     Py_CLEAR(state->keyobject_type);
-    Py_CLEAR(state->lru_list_elem_type);
     return 0;
 }
 

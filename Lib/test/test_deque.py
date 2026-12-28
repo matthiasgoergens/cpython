@@ -249,6 +249,55 @@ class TestBasic(unittest.TestCase):
         self.assertRaises(IndexError, d.__getitem__, 0)
         self.assertRaises(IndexError, d.__getitem__, -1)
 
+    def test_getitem_while_growing_and_shrinking(self):
+        # Compare with a list, at sizes that make the deque reorganize.
+        rnd = random.Random(141335)
+        for maxlen in None, 700:
+            d = deque(maxlen=maxlen)
+            s = []
+            for up in 0.95, 0.5, 0.1, 0.8, 0.02:
+                left = rnd.random()
+                for i in range(6000):
+                    if rnd.random() < up:
+                        if rnd.random() < left:
+                            d.appendleft(i)
+                            s.insert(0, i)
+                            if maxlen is not None:
+                                del s[maxlen:]
+                        else:
+                            d.append(i)
+                            s.append(i)
+                            if maxlen is not None:
+                                del s[:-maxlen]
+                    elif s:
+                        if rnd.random() < left:
+                            self.assertEqual(d.popleft(), s.pop(0))
+                        else:
+                            self.assertEqual(d.pop(), s.pop())
+                    if s:
+                        j = rnd.randrange(-len(s), len(s))
+                        self.assertEqual(d[j], s[j])
+                    if i % 97 == 0:
+                        self.assertEqual(list(d), s)
+                        self.assertEqual(list(reversed(d)), s[::-1])
+                        self.assertEqual([d[j] for j in range(len(s))], s)
+
+    def test_del_during_removal(self):
+        # Removing an item can run code that changes the deque.
+        class A:
+            def __del__(self):
+                if d is not None and len(d) < 5000:
+                    d.append(0)
+                    d.extendleft(range(100))
+        for remove in (lambda: d.__delitem__(5), lambda: d.clear(),
+                       lambda: d.__setitem__(5, 1), lambda: d.__init__('abc'),
+                       lambda: d.pop(), lambda: d.popleft()):
+            d = deque(A() for i in range(10))
+            remove()
+            support.gc_collect()
+            self.assertEqual(len(d), len(list(d)))
+            d = None
+
     def test_index(self):
         for n in 1, 2, 30, 40, 200:
 
@@ -762,17 +811,22 @@ class TestBasic(unittest.TestCase):
 
     @support.cpython_only
     def test_sizeof(self):
-        MAXFREEBLOCKS = 16
         BLOCKLEN = 64
-        basesize = support.calcvobjsize('2P5n%dPP' % MAXFREEBLOCKS)
-        blocksize = struct.calcsize('P%dPP' % BLOCKLEN)
+        MINRING = 8
+        basesize = support.calcvobjsize('nnNPPPNNNPNP%dPP' % MINRING)
+        blocksize = struct.calcsize('%dP' % BLOCKLEN)
+        ptrsize = struct.calcsize('P')
         self.assertEqual(object.__sizeof__(deque()), basesize)
         check = self.check_sizeof
-        check(deque(), basesize + blocksize)
+        check(deque(), basesize)
         check(deque('a'), basesize + blocksize)
         check(deque('a' * (BLOCKLEN - 1)), basesize + blocksize)
         check(deque('a' * BLOCKLEN), basesize + 2 * blocksize)
-        check(deque('a' * (42 * BLOCKLEN)), basesize + 43 * blocksize)
+        # The pointers to more than MINRING blocks need extra space.
+        check(deque('a' * (MINRING * BLOCKLEN - 1)),
+              basesize + MINRING * blocksize)
+        check(deque('a' * (MINRING * BLOCKLEN)),
+              basesize + (MINRING + 1) * blocksize + 2 * MINRING * ptrsize)
 
 class TestVariousIteratorArgs(unittest.TestCase):
 

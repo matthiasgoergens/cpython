@@ -58,8 +58,9 @@ typedef struct dequeobject dequeobject;
 
 typedef struct {
     PyObject_HEAD
-    struct BLOCK *b;
-    Py_ssize_t index;
+    PyObject **ptr;        /* next item, if run > 0 */
+    Py_ssize_t run;        /* contiguous items left at ptr */
+    size_t seq;            /* sequence number of the next item */
     dequeobject *deque;
     size_t state;          /* state when the iterator is created */
     Py_ssize_t counter;    /* number of items remaining for iteration */
@@ -83,167 +84,531 @@ class dequeobject_converter(self_converter):
    Written and maintained by Raymond D. Hettinger <python@rcn.com>
 */
 
-/* The block length may be set to any number over 1.  Larger numbers
- * reduce the number of calls to the memory allocator, give faster
- * indexing and rotation, and reduce the link to data overhead ratio.
- * Making the block length a power of two speeds-up the modulo
- * and division calculations in deque_item() and deque_ass_item().
+/* Where a deque keeps its items.
+ *
+ * The items are in blocks of BLOCKLEN pointers.  This assures that appends or
+ * pops never move any other data elements besides the one being appended or
+ * popped, and it avoids realloc(), resulting in more predictable performance.
+ * Larger blocks reduce the number of calls to the memory allocator.  With 64
+ * pointers a block just fits into the largest size class of the small object
+ * allocator.
+ *
+ * Items are numbered: the leftmost one has number s.first, the next one
+ * s.first + 1, and so on.  Item p is in block p / BLOCKLEN, at p % BLOCKLEN.
+ *
+ * Pointers to the blocks are in a ring buffer, so that any item is found in
+ * constant time.  When the ring is full, another one of twice the size takes
+ * over, but the entries of the old one move only two at a time, whenever a
+ * block is added or removed.  So there is no single slow append or pop, no
+ * matter how long the deque is.
+ *
+ * An empty deque may or may not have a block.  If it does, s.first is never on
+ * the edge of the block, so appends in either direction can use it.  If not,
+ * s.first is on an edge, so appends in either direction ask for a block.
  */
 
-#define BLOCKLEN 64
-#define CENTER ((BLOCKLEN - 1) / 2)
-#define MAXFREEBLOCKS 16
-
-/* Data for deque objects is stored in a doubly-linked list of fixed
- * length blocks.  This assures that appends or pops never move any
- * other data elements besides the one being appended or popped.
- *
- * Another advantage is that it completely avoids use of realloc(),
- * resulting in more predictable performance.
- *
- * Textbook implementations of doubly-linked lists store one datum
- * per link, but that gives them a 200% memory overhead (a prev and
- * next link for each datum) and it costs one malloc() call per data
- * element.  By using fixed-length blocks, the link to data ratio is
- * significantly improved and there are proportionally fewer calls
- * to malloc() and free().  The data blocks of consecutive pointers
- * also improve cache locality.
- *
- * The list of blocks is never empty, so d.leftblock and d.rightblock
- * are never equal to NULL.  The list is not circular.
- *
- * A deque d's first element is at d.leftblock[leftindex]
- * and its last element is at d.rightblock[rightindex].
- *
- * Unlike Python slice indices, these indices are inclusive on both
- * ends.  This makes the algorithms for left and right operations
- * more symmetrical and it simplifies the design.
- *
- * The indices, d.leftindex and d.rightindex are always in the range:
- *     0 <= index < BLOCKLEN
- *
- * And their exact relationship is:
- *     (d.leftindex + d.len - 1) % BLOCKLEN == d.rightindex
- *
- * Whenever d.leftblock == d.rightblock, then:
- *     d.leftindex + d.len - 1 == d.rightindex
- *
- * However, when d.leftblock != d.rightblock, the d.leftindex and
- * d.rightindex become indices into distinct blocks and either may
- * be larger than the other.
- *
- * Empty deques have:
- *     d.len == 0
- *     d.leftblock == d.rightblock
- *     d.leftindex == CENTER + 1
- *     d.rightindex == CENTER
- *
- * Checking for d.len == 0 is the intended way to see whether d is empty.
- */
+#define BLOCKSHIFT 6
+#define BLOCKLEN ((Py_ssize_t)1 << BLOCKSHIFT)
+#define BLOCKMASK (BLOCKLEN - 1)
+#define MINRING 8               /* power of two */
+#define FIRST ((size_t)1 << (8 * sizeof(size_t) - 2))   /* far from wrapping */
 
 typedef struct BLOCK {
-    struct BLOCK *leftlink;
     PyObject *data[BLOCKLEN];
-    struct BLOCK *rightlink;
 } block;
+
+struct store {
+    size_t first;               /* number of the leftmost item */
+    block *leftblock;           /* both NULL if there is no block yet */
+    block *rightblock;
+    /* Block k, with items k * BLOCKLEN and so on, is at ring[k & mask] ... */
+    void **ring;
+    size_t mask;                /* capacity - 1 */
+    /* ... unless k is in the range left_behind, left_behind + num_left,
+       then it still is at old[k & oldmask]. */
+    size_t left_behind;
+    size_t num_left;
+    void **old;                 /* NULL if nothing is on the move */
+    size_t oldmask;
+    block *spare;
+    void *small_ring[MINRING];
+};
 
 struct dequeobject {
     PyObject_VAR_HEAD
-    block *leftblock;
-    block *rightblock;
-    Py_ssize_t leftindex;       /* 0 <= leftindex < BLOCKLEN */
-    Py_ssize_t rightindex;      /* 0 <= rightindex < BLOCKLEN */
     size_t state;               /* incremented whenever the indices move */
     Py_ssize_t maxlen;          /* maxlen is -1 for unbounded deques */
-    Py_ssize_t numfreeblocks;
-    block *freeblocks[MAXFREEBLOCKS];
+    struct store s;
     PyObject *weakreflist;
 };
 
 #define dequeobject_CAST(op)    ((dequeobject *)(op))
+#define CAPACITY(s) ((s)->mask + 1)
 
-/* For debug builds, add error checking to track the endpoints
- * in the chain of links.  The goal is to make sure that link
- * assignments only take place at endpoints so that links already
- * in use do not get overwritten.
- *
- * CHECK_END should happen before each assignment to a block's link field.
- * MARK_END should happen whenever a link field becomes a new endpoint.
- * This happens when new blocks are added or whenever an existing
- * block is freed leaving another existing block as the new endpoint.
- */
+/*** The ring ***/
 
-#ifndef NDEBUG
-#define MARK_END(link)  link = NULL;
-#define CHECK_END(link) assert(link == NULL);
-#define CHECK_NOT_END(link) assert(link != NULL);
-#else
-#define MARK_END(link)
-#define CHECK_END(link)
-#define CHECK_NOT_END(link)
-#endif
+static inline Py_ALWAYS_INLINE void **
+ring_slot(struct store *s, size_t p)
+{
+    if (p - s->left_behind < s->num_left) {
+        return &s->old[p & s->oldmask];
+    }
+    return &s->ring[p & s->mask];
+}
 
-/* A simple freelisting scheme is used to minimize calls to the memory
-   allocator.  It accommodates common use cases where new blocks are being
-   added at about the same rate as old blocks are being freed.
- */
+static void **
+ring_alloc(struct store *s, size_t capacity)
+{
+    if (capacity == MINRING) {
+        return s->small_ring;
+    }
+    return PyMem_New(void *, capacity);
+}
 
-static inline block *
-newblock(dequeobject *deque) {
+static void
+ring_free(struct store *s, void **ring)
+{
+    if (ring == s->small_ring) {
+        return;
+    }
+    PyMem_Free(ring);
+}
+
+/* Move up to two entries out of the old ring.  The n entries from p on are in
+   use; the others in the old ring were removed since it became the old one.
+
+   This runs whenever the number of entries changes, and that is always often
+   enough to be done before the next change of capacity: a ring that grew to
+   2c has at most c entries to move, and it takes at least c / 2 appends or
+   pops until it is full or less than a quarter full.  A ring that shrank to c
+   has less than c / 2 entries to move, and it takes at least c / 4. */
+static Py_NO_INLINE void
+ring_step(struct store *s, size_t p, Py_ssize_t n)
+{
+    size_t lo = s->left_behind;
+    size_t hi = lo + s->num_left;
+    if ((Py_ssize_t)(p - lo) > 0) {
+        lo = p;
+    }
+    if ((Py_ssize_t)(hi - (p + n)) > 0) {
+        hi = p + n;
+    }
+    for (int i = 0; i < 2 && (Py_ssize_t)(hi - lo) > 0; i++) {
+        s->ring[lo & s->mask] = s->old[lo & s->oldmask];
+        lo++;
+    }
+    s->left_behind = lo;
+    if ((Py_ssize_t)(hi - lo) > 0) {
+        s->num_left = hi - lo;
+        return;
+    }
+    s->num_left = 0;
+    ring_free(s, s->old);
+    s->old = NULL;
+}
+
+/* Double the capacity of a full ring with entries from p on. */
+static Py_NO_INLINE int
+ring_grow(struct store *s, size_t p)
+{
+    size_t capacity = CAPACITY(s);
+    assert(s->old == NULL);
+    void **ring = ring_alloc(s, 2 * capacity);
+    if (ring == NULL) {
+        PyErr_NoMemory();
+        return -1;
+    }
+    s->old = s->ring;
+    s->oldmask = s->mask;
+    s->left_behind = p;
+    s->num_left = capacity;
+    s->ring = ring;
+    s->mask = 2 * capacity - 1;
+    return 0;
+}
+
+/* Halve the capacity of a ring that is at most a quarter full. */
+static Py_NO_INLINE void
+ring_shrink(struct store *s, size_t p, Py_ssize_t n)
+{
+    size_t half = CAPACITY(s) / 2;
+    void **ring = ring_alloc(s, half);
+    if (ring == NULL) {
+        return;
+    }
+    s->old = s->ring;
+    s->oldmask = s->mask;
+    s->left_behind = p;
+    s->num_left = n;
+    s->ring = ring;
+    s->mask = half - 1;
+}
+
+/*** Life and death ***/
+
+static void
+store_init(struct store *s)
+{
+    /* tp_alloc() has cleared everything else. */
+    s->first = FIRST;
+    s->ring = s->small_ring;
+    s->mask = MINRING - 1;
+}
+
+/* Move everything from src, which is empty afterwards. */
+static void
+store_move(struct store *dst, struct store *src)
+{
+    *dst = *src;
+    if (dst->ring == src->small_ring) {
+        dst->ring = dst->small_ring;
+    }
+    if (dst->old == src->small_ring) {
+        dst->old = dst->small_ring;
+    }
+    memset(src, 0, sizeof(*src));
+    store_init(src);
+}
+
+static inline size_t
+num_blocks(struct store *s, Py_ssize_t n)
+{
+    if (n == 0) {
+        return s->leftblock != NULL;
+    }
+    return (((s->first & BLOCKMASK) + n - 1) >> BLOCKSHIFT) + 1;
+}
+
+/* Free the memory for n items, but don't touch the items. */
+static void
+store_free(struct store *s, Py_ssize_t n)
+{
+    size_t k = s->first >> BLOCKSHIFT;
+    for (size_t left = num_blocks(s, n); left > 0; left--, k++) {
+        PyMem_Free(*ring_slot(s, k));
+    }
+    PyMem_Free(s->spare);
+    if (s->old != NULL) {
+        ring_free(s, s->old);
+    }
+    ring_free(s, s->ring);
+}
+
+static size_t
+store_size(struct store *s, Py_ssize_t n)
+{
+    size_t res = (num_blocks(s, n) + (s->spare != NULL)) * sizeof(block);
+    if (s->ring != s->small_ring) {
+        res += CAPACITY(s) * sizeof(void *);
+    }
+    if (s->old != NULL && s->old != s->small_ring) {
+        res += (s->oldmask + 1) * sizeof(void *);
+    }
+    return res;
+}
+
+/*** Finding items ***/
+
+static inline Py_ALWAYS_INLINE PyObject **
+item_slot(struct store *s, size_t p)
+{
+    block *b = *ring_slot(s, p >> BLOCKSHIFT);
+    return &b->data[p & BLOCKMASK];
+}
+
+/* Items p, p + 1, ... that are next to each other in memory, n at most.
+   Points *ptr to item p and returns how many there are. */
+static inline Py_ssize_t
+run_right(struct store *s, size_t p, Py_ssize_t n, PyObject ***ptr)
+{
+    *ptr = item_slot(s, p);
+    size_t m = BLOCKLEN - (p & BLOCKMASK);
+    return Py_MIN((size_t)n, m);
+}
+
+/* Likewise with p, p - 1, ... */
+static inline Py_ssize_t
+run_left(struct store *s, size_t p, Py_ssize_t n, PyObject ***ptr)
+{
+    *ptr = item_slot(s, p);
+    size_t m = (p & BLOCKMASK) + 1;
+    return Py_MIN((size_t)n, m);
+}
+
+/* Move items p, ..., p + n - 1 by one, over the item next to them. */
+static void
+shift_left(struct store *s, size_t p, Py_ssize_t n)
+{
+    PyObject **ptr;
+    while (n > 0) {
+        Py_ssize_t m = run_right(s, p, n, &ptr);
+        *item_slot(s, p - 1) = ptr[0];
+        memmove(ptr, ptr + 1, (m - 1) * sizeof(PyObject *));
+        p += m;
+        n -= m;
+    }
+}
+
+static void
+shift_right(struct store *s, size_t p, Py_ssize_t n)
+{
+    PyObject **ptr;
+    while (n > 0) {
+        size_t last = p + n - 1;
+        Py_ssize_t m = run_left(s, last, n, &ptr);
+        *item_slot(s, last + 1) = ptr[0];
+        memmove(ptr - (m - 2), ptr - (m - 1), (m - 1) * sizeof(PyObject *));
+        n -= m;
+    }
+}
+
+/*** Changing the ends ***/
+
+static Py_NO_INLINE int
+add_block(dequeobject *deque, int left)
+{
+    struct store *s = &deque->s;
+    block *b = s->spare;
+    if (b == NULL) {
+        b = PyMem_Malloc(sizeof(block));
+        if (b == NULL) {
+            PyErr_NoMemory();
+            return -1;
+        }
+    }
+    s->spare = NULL;
+
+    size_t k = s->first >> BLOCKSHIFT;
+    if (s->leftblock == NULL) {
+        /* Start in the center, with space in both directions. */
+        assert(Py_SIZE(deque) == 0);
+        s->first = (k << BLOCKSHIFT) + BLOCKLEN / 2;
+        s->leftblock = s->rightblock = b;
+        *ring_slot(s, k) = b;
+        return 0;
+    }
+    size_t n = num_blocks(s, Py_SIZE(deque));
+    if (n == CAPACITY(s) && ring_grow(s, k) < 0) {
+        s->spare = b;
+        return -1;
+    }
+    if (s->old != NULL) {
+        ring_step(s, k, n);
+    }
+    if (left) {
+        *ring_slot(s, k - 1) = b;
+        s->leftblock = b;
+    }
+    else {
+        *ring_slot(s, k + n) = b;
+        s->rightblock = b;
+    }
+    return 0;
+}
+
+/* The last item in one of the outer blocks went away, and there is no place
+   left on its other side. */
+static Py_NO_INLINE void
+drop_block(dequeobject *deque, int left)
+{
+    struct store *s = &deque->s;
+    if (Py_SIZE(deque) == 0) {
+        /* Keep the block, but start from its center again.  So in an empty
+           deque, s.first is never on the edge of a block. */
+        size_t k = (s->first - left) >> BLOCKSHIFT;
+        s->first = (k << BLOCKSHIFT) + BLOCKLEN / 2;
+        return;
+    }
+    if (s->old == NULL) {
+        /* Start counting from FIRST again, so that the numbers don't wrap
+           around, not even with 32 bits.  The places in the ring stay. */
+        s->first = FIRST + (s->first & (CAPACITY(s) * BLOCKLEN - 1));
+    }
     block *b;
-    if (deque->numfreeblocks) {
-        deque->numfreeblocks--;
-        return deque->freeblocks[deque->numfreeblocks];
+    size_t k = s->first >> BLOCKSHIFT;
+    size_t n = num_blocks(s, Py_SIZE(deque));
+    if (left) {
+        b = s->leftblock;
+        s->leftblock = *ring_slot(s, k);
     }
-    b = PyMem_Malloc(sizeof(block));
-    if (b != NULL) {
-        return b;
+    else {
+        b = s->rightblock;
+        s->rightblock = *ring_slot(s, k + n - 1);
     }
-    PyErr_NoMemory();
-    return NULL;
+    if (s->spare == NULL) {
+        s->spare = b;
+    }
+    else {
+        PyMem_Free(b);
+    }
+    if (s->old != NULL) {
+        ring_step(s, k, n);
+    }
+    else if (n < CAPACITY(s) / 4 && CAPACITY(s) > MINRING) {
+        ring_shrink(s, k, n);
+    }
+}
+
+/* Let an empty deque put the first item at that place in its block. */
+static inline int
+prefer_start(dequeobject *deque, Py_ssize_t index)
+{
+    struct store *s = &deque->s;
+    if (Py_SIZE(deque) == 0) {
+        if (s->leftblock == NULL && add_block(deque, 0) < 0) {
+            return -1;
+        }
+        s->first = (s->first & ~(size_t)BLOCKMASK) + index;
+    }
+    return 0;
+}
+
+static inline Py_ALWAYS_INLINE int
+make_room_right(dequeobject *deque)
+{
+    struct store *s = &deque->s;
+    if (((s->first + Py_SIZE(deque)) & BLOCKMASK) == 0) {
+        return add_block(deque, 0);
+    }
+    return 0;
+}
+
+static inline Py_ALWAYS_INLINE int
+make_room_left(dequeobject *deque)
+{
+    struct store *s = &deque->s;
+    if ((s->first & BLOCKMASK) == 0) {
+        return add_block(deque, 1);
+    }
+    return 0;
+}
+
+/* These need room. */
+static inline Py_ALWAYS_INLINE void
+put_right(dequeobject *deque, PyObject *item)
+{
+    struct store *s = &deque->s;
+    size_t p = s->first + Py_SIZE(deque);
+    s->rightblock->data[p & BLOCKMASK] = item;
+    Py_SET_SIZE(deque, Py_SIZE(deque) + 1);
+}
+
+static inline Py_ALWAYS_INLINE void
+put_left(dequeobject *deque, PyObject *item)
+{
+    struct store *s = &deque->s;
+    size_t p = --s->first;
+    s->leftblock->data[p & BLOCKMASK] = item;
+    Py_SET_SIZE(deque, Py_SIZE(deque) + 1);
+}
+
+/* These need an item. */
+static inline Py_ALWAYS_INLINE PyObject *
+take_right(dequeobject *deque)
+{
+    struct store *s = &deque->s;
+    Py_SET_SIZE(deque, Py_SIZE(deque) - 1);
+    size_t p = s->first + Py_SIZE(deque);
+    PyObject *item = s->rightblock->data[p & BLOCKMASK];
+    if ((p & BLOCKMASK) == 0) {
+        drop_block(deque, 0);
+    }
+    return item;
+}
+
+static inline Py_ALWAYS_INLINE PyObject *
+take_left(dequeobject *deque)
+{
+    struct store *s = &deque->s;
+    size_t p = s->first++;
+    Py_SET_SIZE(deque, Py_SIZE(deque) - 1);
+    PyObject *item = s->leftblock->data[p & BLOCKMASK];
+    if (((p + 1) & BLOCKMASK) == 0) {
+        drop_block(deque, 1);
+    }
+    return item;
+}
+
+/*** For rotate() ***/
+
+/* Make room on the right for between 1 and n items next to each other.  Points
+   *ptr to the first place and returns how many there are, or -1. */
+static inline Py_ssize_t
+room_right(dequeobject *deque, Py_ssize_t n, PyObject ***ptr)
+{
+    struct store *s = &deque->s;
+    size_t p = s->first + Py_SIZE(deque);
+    if (make_room_right(deque) < 0) {
+        return -1;
+    }
+    *ptr = &s->rightblock->data[p & BLOCKMASK];
+    return Py_MIN(n, BLOCKLEN - (Py_ssize_t)(p & BLOCKMASK));
+}
+
+/* Likewise on the left, with *ptr pointing to the rightmost place. */
+static inline Py_ssize_t
+room_left(dequeobject *deque, Py_ssize_t n, PyObject ***ptr)
+{
+    struct store *s = &deque->s;
+    size_t p = s->first - 1;
+    if (make_room_left(deque) < 0) {
+        return -1;
+    }
+    *ptr = &s->leftblock->data[p & BLOCKMASK];
+    return Py_MIN(n, (Py_ssize_t)(p & BLOCKMASK) + 1);
+}
+
+/* Like run_right() and run_left(), for the items at the ends. */
+static inline Py_ssize_t
+leftmost_items(dequeobject *deque, Py_ssize_t n, PyObject ***ptr)
+{
+    struct store *s = &deque->s;
+    size_t index = s->first & BLOCKMASK;
+    *ptr = &s->leftblock->data[index];
+    return Py_MIN(n, BLOCKLEN - (Py_ssize_t)index);
+}
+
+static inline Py_ssize_t
+rightmost_items(dequeobject *deque, Py_ssize_t n, PyObject ***ptr)
+{
+    struct store *s = &deque->s;
+    size_t last = s->first + Py_SIZE(deque) - 1;
+    size_t index = last & BLOCKMASK;
+    *ptr = &s->rightblock->data[index];
+    return Py_MIN(n, (Py_ssize_t)index + 1);
 }
 
 static inline void
-freeblock(dequeobject *deque, block *b)
+moved_right_to_left(dequeobject *deque, Py_ssize_t m)
 {
-    if (deque->numfreeblocks < MAXFREEBLOCKS) {
-        deque->freeblocks[deque->numfreeblocks] = b;
-        deque->numfreeblocks++;
-    } else {
-        PyMem_Free(b);
+    struct store *s = &deque->s;
+    s->first -= m;
+    if (((s->first + Py_SIZE(deque)) & BLOCKMASK) == 0) {
+        drop_block(deque, 0);
+    }
+}
+
+static inline void
+moved_left_to_right(dequeobject *deque, Py_ssize_t m)
+{
+    struct store *s = &deque->s;
+    s->first += m;
+    if ((s->first & BLOCKMASK) == 0) {
+        drop_block(deque, 1);
     }
 }
 
 static PyObject *
 deque_new(PyTypeObject *type, PyObject *args, PyObject *kwds)
 {
-    dequeobject *deque;
-    block *b;
-
-    /* create dequeobject structure */
-    deque = (dequeobject *)type->tp_alloc(type, 0);
+    dequeobject *deque = (dequeobject *)type->tp_alloc(type, 0);
     if (deque == NULL)
         return NULL;
-
-    b = newblock(deque);
-    if (b == NULL) {
-        Py_DECREF(deque);
-        return NULL;
-    }
-    MARK_END(b->leftlink);
-    MARK_END(b->rightlink);
-
-    assert(BLOCKLEN >= 2);
+    store_init(&deque->s);
     Py_SET_SIZE(deque, 0);
-    deque->leftblock = b;
-    deque->rightblock = b;
-    deque->leftindex = CENTER + 1;
-    deque->rightindex = CENTER;
     deque->state = 0;
     deque->maxlen = -1;
-    deque->numfreeblocks = 0;
     deque->weakreflist = NULL;
-
     return (PyObject *)deque;
 }
 
@@ -260,35 +625,12 @@ static PyObject *
 deque_pop_impl(dequeobject *deque)
 /*[clinic end generated code: output=2e5f7890c4251f07 input=55c5b6a8ad51d72f]*/
 {
-    PyObject *item;
-    block *prevblock;
-
     if (Py_SIZE(deque) == 0) {
         PyErr_SetString(PyExc_IndexError, "pop from an empty deque");
         return NULL;
     }
-    item = deque->rightblock->data[deque->rightindex];
-    deque->rightindex--;
-    Py_SET_SIZE(deque, Py_SIZE(deque) - 1);
+    PyObject *item = take_right(deque);
     deque->state++;
-
-    if (deque->rightindex < 0) {
-        if (Py_SIZE(deque)) {
-            prevblock = deque->rightblock->leftlink;
-            assert(deque->leftblock != deque->rightblock);
-            freeblock(deque, deque->rightblock);
-            CHECK_NOT_END(prevblock);
-            MARK_END(prevblock->rightlink);
-            deque->rightblock = prevblock;
-            deque->rightindex = BLOCKLEN - 1;
-        } else {
-            assert(deque->leftblock == deque->rightblock);
-            assert(deque->leftindex == deque->rightindex+1);
-            /* re-center instead of freeing a block */
-            deque->leftindex = CENTER + 1;
-            deque->rightindex = CENTER;
-        }
-    }
     return item;
 }
 
@@ -305,78 +647,44 @@ static PyObject *
 deque_popleft_impl(dequeobject *deque)
 /*[clinic end generated code: output=62b154897097ff68 input=1571ce88fe3053de]*/
 {
-    PyObject *item;
-    block *prevblock;
-
     if (Py_SIZE(deque) == 0) {
         PyErr_SetString(PyExc_IndexError, "pop from an empty deque");
         return NULL;
     }
-    assert(deque->leftblock != NULL);
-    item = deque->leftblock->data[deque->leftindex];
-    deque->leftindex++;
-    Py_SET_SIZE(deque, Py_SIZE(deque) - 1);
+    PyObject *item = take_left(deque);
     deque->state++;
-
-    if (deque->leftindex == BLOCKLEN) {
-        if (Py_SIZE(deque)) {
-            assert(deque->leftblock != deque->rightblock);
-            prevblock = deque->leftblock->rightlink;
-            freeblock(deque, deque->leftblock);
-            CHECK_NOT_END(prevblock);
-            MARK_END(prevblock->leftlink);
-            deque->leftblock = prevblock;
-            deque->leftindex = 0;
-        } else {
-            assert(deque->leftblock == deque->rightblock);
-            assert(deque->leftindex == deque->rightindex+1);
-            /* re-center instead of freeing a block */
-            deque->leftindex = CENTER + 1;
-            deque->rightindex = CENTER;
-        }
-    }
     return item;
 }
 
 /* The deque's size limit is d.maxlen.  The limit can be zero or positive.
  * If there is no limit, then d.maxlen == -1.
  *
- * After an item is added to a deque, we check to see if the size has
- * grown past the limit. If it has, we get the size back down to the limit
- * by popping an item off of the opposite end.  The methods that can
- * trigger this are append(), appendleft(), extend(), and extendleft().
- *
- * The macro to check whether a deque needs to be trimmed uses a single
- * unsigned test that returns true whenever 0 <= maxlen < Py_SIZE(deque).
+ * When a deque is at its limit, append() and friends first take an item off
+ * the opposite end, so that a bounded deque never needs room for more than
+ * maxlen items.  The old item is only released once the deque is consistent.
  */
 
-#define NEEDS_TRIM(deque, maxlen) ((size_t)(maxlen) < (size_t)(Py_SIZE(deque)))
-
-static inline int
+static inline Py_ALWAYS_INLINE int
 deque_append_lock_held(dequeobject *deque, PyObject *item, Py_ssize_t maxlen)
 {
-    if (deque->rightindex == BLOCKLEN - 1) {
-        block *b = newblock(deque);
-        if (b == NULL) {
+    PyObject *olditem = NULL;
+    if ((size_t)Py_SIZE(deque) >= (size_t)maxlen) {
+        if (Py_SIZE(deque) == 0) {
+            deque->state++;
             Py_DECREF(item);
-            return -1;
+            return 0;
         }
-        b->leftlink = deque->rightblock;
-        CHECK_END(deque->rightblock->rightlink);
-        deque->rightblock->rightlink = b;
-        deque->rightblock = b;
-        MARK_END(b->rightlink);
-        deque->rightindex = -1;
+        olditem = take_left(deque);
     }
-    Py_SET_SIZE(deque, Py_SIZE(deque) + 1);
-    deque->rightindex++;
-    deque->rightblock->data[deque->rightindex] = item;
-    if (NEEDS_TRIM(deque, maxlen)) {
-        PyObject *olditem = deque_popleft_impl(deque);
-        Py_DECREF(olditem);
-    } else {
-        deque->state++;
+    if (make_room_right(deque) < 0) {
+        /* Only without a limit, or if there was no block to reuse. */
+        Py_XDECREF(olditem);
+        Py_DECREF(item);
+        return -1;
     }
+    put_right(deque, item);
+    deque->state++;
+    Py_XDECREF(olditem);
     return 0;
 }
 
@@ -400,32 +708,28 @@ deque_append_impl(dequeobject *deque, PyObject *item)
     Py_RETURN_NONE;
 }
 
-static inline int
+static inline Py_ALWAYS_INLINE int
 deque_appendleft_lock_held(dequeobject *deque, PyObject *item,
                            Py_ssize_t maxlen)
 {
-    if (deque->leftindex == 0) {
-        block *b = newblock(deque);
-        if (b == NULL) {
+    PyObject *olditem = NULL;
+    if ((size_t)Py_SIZE(deque) >= (size_t)maxlen) {
+        if (Py_SIZE(deque) == 0) {
+            deque->state++;
             Py_DECREF(item);
-            return -1;
+            return 0;
         }
-        b->rightlink = deque->leftblock;
-        CHECK_END(deque->leftblock->leftlink);
-        deque->leftblock->leftlink = b;
-        deque->leftblock = b;
-        MARK_END(b->leftlink);
-        deque->leftindex = BLOCKLEN;
+        olditem = take_right(deque);
     }
-    Py_SET_SIZE(deque, Py_SIZE(deque) + 1);
-    deque->leftindex--;
-    deque->leftblock->data[deque->leftindex] = item;
-    if (NEEDS_TRIM(deque, maxlen)) {
-        PyObject *olditem = deque_pop_impl(deque);
-        Py_DECREF(olditem);
-    } else {
-        deque->state++;
+    if (make_room_left(deque) < 0) {
+        /* Only without a limit, or if there was no block to reuse. */
+        Py_XDECREF(olditem);
+        Py_DECREF(item);
+        return -1;
     }
+    put_left(deque, item);
+    deque->state++;
+    Py_XDECREF(olditem);
     return 0;
 }
 
@@ -517,11 +821,9 @@ deque_extend_impl(dequeobject *deque, PyObject *iterable)
         return consume_iterator(it);
 
     /* Space saving heuristic.  Start filling from the left */
-    if (Py_SIZE(deque) == 0) {
-        assert(deque->leftblock == deque->rightblock);
-        assert(deque->leftindex == deque->rightindex+1);
-        deque->leftindex = 1;
-        deque->rightindex = 0;
+    if (prefer_start(deque, 1) < 0) {
+        Py_DECREF(it);
+        return NULL;
     }
 
     iternext = *Py_TYPE(it)->tp_iternext;
@@ -572,11 +874,9 @@ deque_extendleft_impl(dequeobject *deque, PyObject *iterable)
         return consume_iterator(it);
 
     /* Space saving heuristic.  Start filling from the right */
-    if (Py_SIZE(deque) == 0) {
-        assert(deque->leftblock == deque->rightblock);
-        assert(deque->leftindex == deque->rightindex+1);
-        deque->leftindex = BLOCKLEN - 1;
-        deque->rightindex = BLOCKLEN - 2;
+    if (prefer_start(deque, BLOCKLEN - 1) < 0) {
+        Py_DECREF(it);
+        return NULL;
     }
 
     iternext = *Py_TYPE(it)->tp_iternext;
@@ -629,31 +929,26 @@ deque_copy_impl(dequeobject *deque)
             return NULL;
         new_deque->maxlen = old_deque->maxlen;
 
-        /* Copy elements directly by walking the block structure.
-         * This is safe because the caller holds the deque lock and
+        /* This is safe because the caller holds the deque lock and
          * the new deque is not yet visible to other threads.
          */
         if (n > 0) {
-            block *b = old_deque->leftblock;
-            Py_ssize_t index = old_deque->leftindex;
-
-            /* Space saving heuristic.  Start filling from the left */
-            assert(new_deque->leftblock == new_deque->rightblock);
-            assert(new_deque->leftindex == new_deque->rightindex + 1);
-            new_deque->leftindex = 1;
-            new_deque->rightindex = 0;
-
-            for (Py_ssize_t i = 0; i < n; i++) {
-                PyObject *item = b->data[index];
-                if (deque_append_lock_held(new_deque, Py_NewRef(item),
-                                           new_deque->maxlen) < 0) {
-                    Py_DECREF(new_deque);
-                    return NULL;
-                }
-                index++;
-                if (index == BLOCKLEN) {
-                    b = b->rightlink;
-                    index = 0;
+            if (prefer_start(new_deque, 1) < 0) {
+                Py_DECREF(new_deque);
+                return NULL;
+            }
+            size_t seq = old_deque->s.first;
+            PyObject **ptr;
+            while (n > 0) {
+                Py_ssize_t m = run_right(&old_deque->s, seq, n, &ptr);
+                seq += m;
+                n -= m;
+                for (Py_ssize_t i = 0; i < m; i++) {
+                    if (make_room_right(new_deque) < 0) {
+                        Py_DECREF(new_deque);
+                        return NULL;
+                    }
+                    put_right(new_deque, Py_NewRef(ptr[i]));
                 }
             }
         }
@@ -731,88 +1026,44 @@ deque_concat_impl(dequeobject *deque, PyObject *other)
     return new_deque;
 }
 
+/* Give up n items and all memory.  Nobody else may see the store anymore,
+   because this can run arbitrary code. */
+static void
+store_release(struct store *s, Py_ssize_t n)
+{
+    size_t seq = s->first;
+    PyObject **ptr;
+    for (Py_ssize_t left = n; left > 0; ) {
+        Py_ssize_t m = run_right(s, seq, left, &ptr);
+        for (Py_ssize_t i = 0; i < m; i++) {
+            Py_DECREF(ptr[i]);
+        }
+        seq += m;
+        left -= m;
+    }
+    store_free(s, n);
+}
+
 static int
 deque_clear(PyObject *self)
 {
-    block *b;
-    block *prevblock;
-    block *leftblock;
-    Py_ssize_t leftindex;
-    Py_ssize_t n, m;
-    PyObject *item;
-    PyObject **itemptr, **limit;
     dequeobject *deque = dequeobject_CAST(self);
+    Py_ssize_t n = Py_SIZE(deque);
 
-    if (Py_SIZE(deque) == 0)
+    if (n == 0)
         return 0;
 
     /* During the process of clearing a deque, decrefs can cause the
        deque to mutate.  To avoid fatal confusion, we have to make the
-       deque empty before clearing the blocks and never refer to
-       anything via deque->ref while clearing.  (This is the same
-       technique used for clearing lists, sets, and dicts.)
-
-       Making the deque empty requires allocating a new empty block.  In
-       the unlikely event that memory is full, we fall back to an
-       alternate method that doesn't require a new block.  Repeating
-       pops in a while-loop is slower, possibly re-entrant (and a clever
-       adversary could cause it to never terminate).
-    */
-
-    b = newblock(deque);
-    if (b == NULL) {
-        PyErr_Clear();
-        goto alternate_method;
-    }
-
-    /* Remember the old size, leftblock, and leftindex */
-    n = Py_SIZE(deque);
-    leftblock = deque->leftblock;
-    leftindex = deque->leftindex;
-
-    /* Set the deque to be empty using the newly allocated block */
-    MARK_END(b->leftlink);
-    MARK_END(b->rightlink);
+       deque empty before releasing the items and never refer to
+       anything via deque->ref while doing so.  (This is the same
+       technique used for clearing lists, sets, and dicts.) */
+    struct store old;
+    store_move(&old, &deque->s);
     Py_SET_SIZE(deque, 0);
-    deque->leftblock = b;
-    deque->rightblock = b;
-    deque->leftindex = CENTER + 1;
-    deque->rightindex = CENTER;
     deque->state++;
 
-    /* Now the old size, leftblock, and leftindex are disconnected from
-       the empty deque and we can use them to decref the pointers.
-    */
-    m = (BLOCKLEN - leftindex > n) ? n : BLOCKLEN - leftindex;
-    itemptr = &leftblock->data[leftindex];
-    limit = itemptr + m;
-    n -= m;
-    while (1) {
-        if (itemptr == limit) {
-            if (n == 0)
-                break;
-            CHECK_NOT_END(leftblock->rightlink);
-            prevblock = leftblock;
-            leftblock = leftblock->rightlink;
-            m = (n > BLOCKLEN) ? BLOCKLEN : n;
-            itemptr = leftblock->data;
-            limit = itemptr + m;
-            n -= m;
-            freeblock(deque, prevblock);
-        }
-        item = *(itemptr++);
-        Py_DECREF(item);
-    }
-    CHECK_END(leftblock->rightlink);
-    freeblock(deque, leftblock);
-    return 0;
-
-  alternate_method:
-    while (Py_SIZE(deque)) {
-        item = deque_pop_impl(deque);
-        assert (item != NULL);
-        Py_DECREF(item);
-    }
+    store_release(&old, n);
     return 0;
 }
 
@@ -846,7 +1097,7 @@ static PyObject *
 deque_inplace_repeat_impl(dequeobject *deque, Py_ssize_t n)
 /*[clinic end generated code: output=e9052495a8eb46f9 input=0ebbaedad03b8abf]*/
 {
-    Py_ssize_t i, m, size;
+    Py_ssize_t i, size;
     PyObject *seq;
     PyObject *rv;
 
@@ -862,36 +1113,18 @@ deque_inplace_repeat_impl(dequeobject *deque, Py_ssize_t n)
 
     if (size == 1) {
         /* common case, repeating a single element */
-        PyObject *item = deque->leftblock->data[deque->leftindex];
+        PyObject *item = *item_slot(&deque->s, deque->s.first);
 
         if (deque->maxlen >= 0 && n > deque->maxlen)
             n = deque->maxlen;
 
         deque->state++;
-        for (i = 0 ; i < n-1 ; ) {
-            if (deque->rightindex == BLOCKLEN - 1) {
-                block *b = newblock(deque);
-                if (b == NULL) {
-                    Py_SET_SIZE(deque, Py_SIZE(deque) + i);
-                    return NULL;
-                }
-                b->leftlink = deque->rightblock;
-                CHECK_END(deque->rightblock->rightlink);
-                deque->rightblock->rightlink = b;
-                deque->rightblock = b;
-                MARK_END(b->rightlink);
-                deque->rightindex = -1;
+        for (i = 0; i < n - 1; i++) {
+            if (make_room_right(deque) < 0) {
+                return NULL;
             }
-            m = n - 1 - i;
-            if (m > BLOCKLEN - 1 - deque->rightindex)
-                m = BLOCKLEN - 1 - deque->rightindex;
-            i += m;
-            while (m--) {
-                deque->rightindex++;
-                deque->rightblock->data[deque->rightindex] = Py_NewRef(item);
-            }
+            put_right(deque, Py_NewRef(item));
         }
-        Py_SET_SIZE(deque, Py_SIZE(deque) + i);
         return Py_NewRef(deque);
     }
 
@@ -939,41 +1172,10 @@ deque_repeat(PyObject *self, Py_ssize_t n)
     return rv;
 }
 
-/* The rotate() method is part of the public API and is used internally
-as a primitive for other methods.
-
-Rotation by 1 or -1 is a common case, so any optimizations for high
-volume rotations should take care not to penalize the common case.
-
-Conceptually, a rotate by one is equivalent to a pop on one side and an
-append on the other.  However, a pop/append pair is unnecessarily slow
-because it requires an incref/decref pair for an object located randomly
-in memory.  It is better to just move the object pointer from one block
-to the next without changing the reference count.
-
-When moving batches of pointers, it is tempting to use memcpy() but that
-proved to be slower than a simple loop for a variety of reasons.
-Memcpy() cannot know in advance that we're copying pointers instead of
-bytes, that the source and destination are pointer aligned and
-non-overlapping, that moving just one pointer is a common case, that we
-never need to move more than BLOCKLEN pointers, and that at least one
-pointer is always moved.
-
-For high volume rotations, newblock() and freeblock() are never called
-more than once.  Previously emptied blocks are immediately reused as a
-destination block.  If a block is left-over at the end, it is freed.
-*/
-
 static int
 _deque_rotate(dequeobject *deque, Py_ssize_t n)
 {
-    block *b = NULL;
-    block *leftblock = deque->leftblock;
-    block *rightblock = deque->rightblock;
-    Py_ssize_t leftindex = deque->leftindex;
-    Py_ssize_t rightindex = deque->rightindex;
-    Py_ssize_t len=Py_SIZE(deque), halflen=len>>1;
-    int rv = -1;
+    Py_ssize_t len = Py_SIZE(deque), halflen = len >> 1;
 
     if (len <= 1)
         return 0;
@@ -984,108 +1186,34 @@ _deque_rotate(dequeobject *deque, Py_ssize_t n)
         else if (n < -halflen)
             n += len;
     }
-    assert(len > 1);
-    assert(-halflen <= n && n <= halflen);
-
     deque->state++;
+    /* It is tempting to use memcpy(), but moving just one item is the most
+       common case. */
     while (n > 0) {
-        if (leftindex == 0) {
-            if (b == NULL) {
-                b = newblock(deque);
-                if (b == NULL)
-                    goto done;
-            }
-            b->rightlink = leftblock;
-            CHECK_END(leftblock->leftlink);
-            leftblock->leftlink = b;
-            leftblock = b;
-            MARK_END(b->leftlink);
-            leftindex = BLOCKLEN;
-            b = NULL;
+        PyObject **src, **dest;
+        Py_ssize_t m = room_left(deque, n, &dest);
+        if (m < 0)
+            return -1;
+        m = rightmost_items(deque, m, &src);
+        for (Py_ssize_t i = 0; i < m; i++) {
+            dest[-i] = src[-i];
         }
-        assert(leftindex > 0);
-        {
-            PyObject **src, **dest;
-            Py_ssize_t m = n;
-
-            if (m > rightindex + 1)
-                m = rightindex + 1;
-            if (m > leftindex)
-                m = leftindex;
-            assert (m > 0 && m <= len);
-            rightindex -= m;
-            leftindex -= m;
-            src = &rightblock->data[rightindex + 1];
-            dest = &leftblock->data[leftindex];
-            n -= m;
-            do {
-                *(dest++) = *(src++);
-            } while (--m);
-        }
-        if (rightindex < 0) {
-            assert(leftblock != rightblock);
-            assert(b == NULL);
-            b = rightblock;
-            CHECK_NOT_END(rightblock->leftlink);
-            rightblock = rightblock->leftlink;
-            MARK_END(rightblock->rightlink);
-            rightindex = BLOCKLEN - 1;
-        }
+        moved_right_to_left(deque, m);
+        n -= m;
     }
     while (n < 0) {
-        if (rightindex == BLOCKLEN - 1) {
-            if (b == NULL) {
-                b = newblock(deque);
-                if (b == NULL)
-                    goto done;
-            }
-            b->leftlink = rightblock;
-            CHECK_END(rightblock->rightlink);
-            rightblock->rightlink = b;
-            rightblock = b;
-            MARK_END(b->rightlink);
-            rightindex = -1;
-            b = NULL;
+        PyObject **src, **dest;
+        Py_ssize_t m = room_right(deque, -n, &dest);
+        if (m < 0)
+            return -1;
+        m = leftmost_items(deque, m, &src);
+        for (Py_ssize_t i = 0; i < m; i++) {
+            dest[i] = src[i];
         }
-        assert (rightindex < BLOCKLEN - 1);
-        {
-            PyObject **src, **dest;
-            Py_ssize_t m = -n;
-
-            if (m > BLOCKLEN - leftindex)
-                m = BLOCKLEN - leftindex;
-            if (m > BLOCKLEN - 1 - rightindex)
-                m = BLOCKLEN - 1 - rightindex;
-            assert (m > 0 && m <= len);
-            src = &leftblock->data[leftindex];
-            dest = &rightblock->data[rightindex + 1];
-            leftindex += m;
-            rightindex += m;
-            n += m;
-            do {
-                *(dest++) = *(src++);
-            } while (--m);
-        }
-        if (leftindex == BLOCKLEN) {
-            assert(leftblock != rightblock);
-            assert(b == NULL);
-            b = leftblock;
-            CHECK_NOT_END(leftblock->rightlink);
-            leftblock = leftblock->rightlink;
-            MARK_END(leftblock->leftlink);
-            leftindex = 0;
-        }
+        moved_left_to_right(deque, m);
+        n += m;
     }
-    rv = 0;
-done:
-    if (b != NULL)
-        freeblock(deque, b);
-    deque->leftblock = leftblock;
-    deque->rightblock = rightblock;
-    deque->leftindex = leftindex;
-    deque->rightindex = rightindex;
-
-    return rv;
+    return 0;
 }
 
 /*[clinic input]
@@ -1122,37 +1250,15 @@ static PyObject *
 deque_reverse_impl(dequeobject *deque)
 /*[clinic end generated code: output=bdeebc2cf8c1f064 input=26f4167fd623027f]*/
 {
-    block *leftblock = deque->leftblock;
-    block *rightblock = deque->rightblock;
-    Py_ssize_t leftindex = deque->leftindex;
-    Py_ssize_t rightindex = deque->rightindex;
-    Py_ssize_t n = Py_SIZE(deque) >> 1;
-    PyObject *tmp;
+    size_t lo = deque->s.first;
+    size_t hi = lo + Py_SIZE(deque) - 1;
 
-    while (--n >= 0) {
-        /* Validate that pointers haven't met in the middle */
-        assert(leftblock != rightblock || leftindex < rightindex);
-        CHECK_NOT_END(leftblock);
-        CHECK_NOT_END(rightblock);
-
-        /* Swap */
-        tmp = leftblock->data[leftindex];
-        leftblock->data[leftindex] = rightblock->data[rightindex];
-        rightblock->data[rightindex] = tmp;
-
-        /* Advance left block/index pair */
-        leftindex++;
-        if (leftindex == BLOCKLEN) {
-            leftblock = leftblock->rightlink;
-            leftindex = 0;
-        }
-
-        /* Step backwards with the right block/index pair */
-        rightindex--;
-        if (rightindex < 0) {
-            rightblock = rightblock->leftlink;
-            rightindex = BLOCKLEN - 1;
-        }
+    for (Py_ssize_t n = Py_SIZE(deque) >> 1; n > 0; n--, lo++, hi--) {
+        PyObject **left = item_slot(&deque->s, lo);
+        PyObject **right = item_slot(&deque->s, hi);
+        PyObject *tmp = *left;
+        *left = *right;
+        *right = tmp;
     }
     Py_RETURN_NONE;
 }
@@ -1172,8 +1278,9 @@ static PyObject *
 deque_count_impl(dequeobject *deque, PyObject *v)
 /*[clinic end generated code: output=2ca26c49b6ab0400 input=4ef67ef2b34dc1fc]*/
 {
-    block *b = deque->leftblock;
-    Py_ssize_t index = deque->leftindex;
+    PyObject **ptr;
+    Py_ssize_t run = 0;
+    size_t seq = deque->s.first;
     Py_ssize_t n = Py_SIZE(deque);
     Py_ssize_t count = 0;
     size_t start_state = deque->state;
@@ -1181,8 +1288,12 @@ deque_count_impl(dequeobject *deque, PyObject *v)
     int cmp;
 
     while (--n >= 0) {
-        CHECK_NOT_END(b);
-        item = Py_NewRef(b->data[index]);
+        if (run == 0) {
+            run = run_right(&deque->s, seq, n + 1, &ptr);
+            seq += run;
+        }
+        run--;
+        item = Py_NewRef(*ptr++);
         cmp = PyObject_RichCompareBool(item, v, Py_EQ);
         Py_DECREF(item);
         if (cmp < 0)
@@ -1195,12 +1306,6 @@ deque_count_impl(dequeobject *deque, PyObject *v)
             return NULL;
         }
 
-        /* Advance left block/index pair */
-        index++;
-        if (index == BLOCKLEN) {
-            b = b->rightlink;
-            index = 0;
-        }
     }
     return PyLong_FromSsize_t(count);
 }
@@ -1217,16 +1322,21 @@ static int
 deque_contains_impl(dequeobject *deque, PyObject *v)
 /*[clinic end generated code: output=5e7718757d3063bf input=8dd115a2cdaf0f23]*/
 {
-    block *b = deque->leftblock;
-    Py_ssize_t index = deque->leftindex;
+    PyObject **ptr;
+    Py_ssize_t run = 0;
+    size_t seq = deque->s.first;
     Py_ssize_t n = Py_SIZE(deque);
     size_t start_state = deque->state;
     PyObject *item;
     int cmp;
 
     while (--n >= 0) {
-        CHECK_NOT_END(b);
-        item = Py_NewRef(b->data[index]);
+        if (run == 0) {
+            run = run_right(&deque->s, seq, n + 1, &ptr);
+            seq += run;
+        }
+        run--;
+        item = Py_NewRef(*ptr++);
         cmp = PyObject_RichCompareBool(item, v, Py_EQ);
         Py_DECREF(item);
         if (cmp) {
@@ -1236,11 +1346,6 @@ deque_contains_impl(dequeobject *deque, PyObject *v)
             PyErr_SetString(PyExc_RuntimeError,
                             "deque mutated during iteration");
             return -1;
-        }
-        index++;
-        if (index == BLOCKLEN) {
-            b = b->rightlink;
-            index = 0;
         }
     }
     return 0;
@@ -1274,10 +1379,11 @@ deque_index_impl(dequeobject *deque, PyObject *v, Py_ssize_t start,
                  Py_ssize_t stop)
 /*[clinic end generated code: output=df45132753175ef9 input=1c3b19632cf3484f]*/
 {
-    Py_ssize_t i, n;
+    Py_ssize_t n;
     PyObject *item;
-    block *b = deque->leftblock;
-    Py_ssize_t index = deque->leftindex;
+    PyObject **ptr;
+    Py_ssize_t run = 0;
+    size_t seq = deque->s.first;
     size_t start_state = deque->state;
     int cmp;
     Py_ssize_t size = Py_SIZE(deque);
@@ -1298,21 +1404,15 @@ deque_index_impl(dequeobject *deque, PyObject *v, Py_ssize_t start,
         start = stop;
     assert(0 <= start && start <= stop && stop <= size);
 
-    for (i=0 ; i < start - BLOCKLEN ; i += BLOCKLEN) {
-        b = b->rightlink;
-    }
-    for ( ; i < start ; i++) {
-        index++;
-        if (index == BLOCKLEN) {
-            b = b->rightlink;
-            index = 0;
-        }
-    }
-
-    n = stop - i;
+    seq += start;
+    n = stop - start;
     while (--n >= 0) {
-        CHECK_NOT_END(b);
-        item = Py_NewRef(b->data[index]);
+        if (run == 0) {
+            run = run_right(&deque->s, seq, n + 1, &ptr);
+            seq += run;
+        }
+        run--;
+        item = Py_NewRef(*ptr++);
         cmp = PyObject_RichCompareBool(item, v, Py_EQ);
         Py_DECREF(item);
         if (cmp > 0)
@@ -1324,23 +1424,10 @@ deque_index_impl(dequeobject *deque, PyObject *v, Py_ssize_t start,
                             "deque mutated during iteration");
             return NULL;
         }
-        index++;
-        if (index == BLOCKLEN) {
-            b = b->rightlink;
-            index = 0;
-        }
     }
     PyErr_SetString(PyExc_ValueError, "deque.index(x): x not in deque");
     return NULL;
 }
-
-/* insert(), remove(), and delitem() are implemented in terms of
-   rotate() for simplicity and reasonable performance near the end
-   points.  If for some reason these methods become popular, it is not
-   hard to re-implement this using direct data movement (similar to
-   the code used in list slice assignments) and achieve a performance
-   boost (by moving each pointer only once instead of twice).
-*/
 
 /*[clinic input]
 @critical_section
@@ -1359,9 +1446,8 @@ deque_insert_impl(dequeobject *deque, Py_ssize_t index, PyObject *value)
 /*[clinic end generated code: output=ef4d2c15d5532b80 input=dbee706586cc9cde]*/
 {
     Py_ssize_t n = Py_SIZE(deque);
-    PyObject *rv;
 
-    if (deque->maxlen == Py_SIZE(deque)) {
+    if ((size_t)n >= (size_t)deque->maxlen) {
         PyErr_SetString(PyExc_IndexError, "deque already at its maximum size");
         return NULL;
     }
@@ -1369,17 +1455,24 @@ deque_insert_impl(dequeobject *deque, Py_ssize_t index, PyObject *value)
         return deque_append_impl(deque, value);
     if (index <= -n || index == 0)
         return deque_appendleft_impl(deque, value);
-    if (_deque_rotate(deque, -index))
-        return NULL;
     if (index < 0)
-        rv = deque_append_impl(deque, value);
-    else
-        rv = deque_appendleft_impl(deque, value);
-    if (rv == NULL)
-        return NULL;
-    Py_DECREF(rv);
-    if (_deque_rotate(deque, index))
-        return NULL;
+        index += n;
+
+    /* Move the shorter side by one. */
+    if (index <= n >> 1) {
+        if (make_room_left(deque) < 0)
+            return NULL;
+        put_left(deque, NULL);
+        shift_left(&deque->s, deque->s.first + 1, index);
+    }
+    else {
+        if (make_room_right(deque) < 0)
+            return NULL;
+        shift_right(&deque->s, deque->s.first + index, n - index);
+        Py_SET_SIZE(deque, n + 1);
+    }
+    *item_slot(&deque->s, deque->s.first + index) = Py_NewRef(value);
+    deque->state++;
     Py_RETURN_NONE;
 }
 
@@ -1403,56 +1496,32 @@ static PyObject *
 deque_item_impl(dequeobject *deque, Py_ssize_t i)
 /*[clinic end generated code: output=52e62af1427d61ef input=89f14f06b29122a1]*/
 {
-    block *b;
-    PyObject *item;
-    Py_ssize_t n, index=i;
-
     if (!valid_index(i, Py_SIZE(deque))) {
         PyErr_SetString(PyExc_IndexError, "deque index out of range");
         return NULL;
     }
-
-    if (i == 0) {
-        i = deque->leftindex;
-        b = deque->leftblock;
-    } else if (i == Py_SIZE(deque) - 1) {
-        i = deque->rightindex;
-        b = deque->rightblock;
-    } else {
-        i += deque->leftindex;
-        n = (Py_ssize_t)((size_t) i / BLOCKLEN);
-        i = (Py_ssize_t)((size_t) i % BLOCKLEN);
-        if (index < (Py_SIZE(deque) >> 1)) {
-            b = deque->leftblock;
-            while (--n >= 0)
-                b = b->rightlink;
-        } else {
-            n = (Py_ssize_t)(
-                    ((size_t)(deque->leftindex + Py_SIZE(deque) - 1))
-                    / BLOCKLEN - n);
-            b = deque->rightblock;
-            while (--n >= 0)
-                b = b->leftlink;
-        }
-    }
-    item = b->data[i];
-    return Py_NewRef(item);
+    return Py_NewRef(*item_slot(&deque->s, deque->s.first + i));
 }
 
 static int
 deque_del_item(dequeobject *deque, Py_ssize_t i)
 {
-    PyObject *item;
-    int rv;
+    Py_ssize_t n = Py_SIZE(deque);
+    size_t first = deque->s.first;
 
-    assert (i >= 0 && i < Py_SIZE(deque));
-    if (_deque_rotate(deque, -i))
-        return -1;
-    item = deque_popleft_impl(deque);
-    rv = _deque_rotate(deque, i);
-    assert (item != NULL);
+    assert (i >= 0 && i < n);
+    PyObject *item = *item_slot(&deque->s, first + i);
+    if (i < n >> 1) {
+        shift_right(&deque->s, first, i);
+        (void)take_left(deque);
+    }
+    else {
+        shift_left(&deque->s, first + i + 1, n - i - 1);
+        (void)take_right(deque);
+    }
+    deque->state++;
     Py_DECREF(item);
-    return rv;
+    return 0;
 }
 
 /*[clinic input]
@@ -1471,13 +1540,20 @@ deque_remove_impl(dequeobject *deque, PyObject *value)
 /*[clinic end generated code: output=54cff28b8ef78c5b input=60eb3f8aa4de532a]*/
 {
     PyObject *item;
-    block *b = deque->leftblock;
-    Py_ssize_t i, n = Py_SIZE(deque), index = deque->leftindex;
+    PyObject **ptr;
+    Py_ssize_t run = 0;
+    Py_ssize_t i, n = Py_SIZE(deque);
+    size_t seq = deque->s.first;
     size_t start_state = deque->state;
     int cmp, rv;
 
     for (i = 0 ; i < n; i++) {
-        item = Py_NewRef(b->data[index]);
+        if (run == 0) {
+            run = run_right(&deque->s, seq, n - i, &ptr);
+            seq += run;
+        }
+        run--;
+        item = Py_NewRef(*ptr++);
         cmp = PyObject_RichCompareBool(item, value, Py_EQ);
         Py_DECREF(item);
         if (cmp < 0) {
@@ -1490,11 +1566,6 @@ deque_remove_impl(dequeobject *deque, PyObject *value)
         }
         if (cmp > 0) {
             break;
-        }
-        index++;
-        if (index == BLOCKLEN) {
-            b = b->rightlink;
-            index = 0;
         }
     }
     if (i == n) {
@@ -1522,32 +1593,15 @@ static int
 deque_ass_item_impl(dequeobject *deque, Py_ssize_t i, PyObject *v)
 /*[clinic end generated code: output=28739a830dc69ab1 input=b767e1a4972fa537]*/
 {
-    block *b;
-    Py_ssize_t n, len=Py_SIZE(deque), halflen=(len+1)>>1, index=i;
-
-    if (!valid_index(i, len)) {
+    if (!valid_index(i, Py_SIZE(deque))) {
         PyErr_SetString(PyExc_IndexError, "deque index out of range");
         return -1;
     }
     if (v == NULL)
         return deque_del_item(deque, i);
 
-    i += deque->leftindex;
-    n = (Py_ssize_t)((size_t) i / BLOCKLEN);
-    i = (Py_ssize_t)((size_t) i % BLOCKLEN);
-    if (index <= halflen) {
-        b = deque->leftblock;
-        while (--n >= 0)
-            b = b->rightlink;
-    } else {
-        n = (Py_ssize_t)(
-                ((size_t)(deque->leftindex + Py_SIZE(deque) - 1))
-                / BLOCKLEN - n);
-        b = deque->rightblock;
-        while (--n >= 0)
-            b = b->leftlink;
-    }
-    Py_SETREF(b->data[i], Py_NewRef(v));
+    PyObject **slot = item_slot(&deque->s, deque->s.first + i);
+    Py_SETREF(*slot, Py_NewRef(v));
     return 0;
 }
 
@@ -1556,20 +1610,10 @@ deque_dealloc(PyObject *self)
 {
     dequeobject *deque = dequeobject_CAST(self);
     PyTypeObject *tp = Py_TYPE(deque);
-    Py_ssize_t i;
 
     PyObject_GC_UnTrack(deque);
     FT_CLEAR_WEAKREFS(self, deque->weakreflist);
-    if (deque->leftblock != NULL) {
-        (void)deque_clear(self);
-        assert(deque->leftblock != NULL);
-        freeblock(deque, deque->leftblock);
-    }
-    deque->leftblock = NULL;
-    deque->rightblock = NULL;
-    for (i=0 ; i < deque->numfreeblocks ; i++) {
-        PyMem_Free(deque->freeblocks[i]);
-    }
+    store_release(&deque->s, Py_SIZE(deque));
     tp->tp_free(deque);
     Py_DECREF(tp);
 }
@@ -1580,23 +1624,16 @@ deque_traverse(PyObject *self, visitproc visit, void *arg)
     dequeobject *deque = dequeobject_CAST(self);
     Py_VISIT(Py_TYPE(deque));
 
-    block *b;
-    PyObject *item;
-    Py_ssize_t index;
-    Py_ssize_t indexlo = deque->leftindex;
-    Py_ssize_t indexhigh;
-
-    for (b = deque->leftblock; b != deque->rightblock; b = b->rightlink) {
-        for (index = indexlo; index < BLOCKLEN ; index++) {
-            item = b->data[index];
-            Py_VISIT(item);
+    size_t seq = deque->s.first;
+    Py_ssize_t n = Py_SIZE(deque);
+    PyObject **ptr;
+    while (n > 0) {
+        Py_ssize_t m = run_right(&deque->s, seq, n, &ptr);
+        for (Py_ssize_t i = 0; i < m; i++) {
+            Py_VISIT(ptr[i]);
         }
-        indexlo = 0;
-    }
-    indexhigh = deque->rightindex;
-    for (index = indexlo; index <= indexhigh; index++) {
-        item = b->data[index];
-        Py_VISIT(item);
+        seq += m;
+        n -= m;
     }
     return 0;
 }
@@ -1800,11 +1837,7 @@ deque___sizeof___impl(dequeobject *deque)
 /*[clinic end generated code: output=4d36e9fb4f30bbaf input=762312f2d4813535]*/
 {
     size_t res = _PyObject_SIZE(Py_TYPE(deque));
-    size_t blocks;
-    blocks = (size_t)(deque->leftindex + Py_SIZE(deque) + BLOCKLEN - 1) / BLOCKLEN;
-    assert(((size_t)deque->leftindex + (size_t)Py_SIZE(deque) - 1) ==
-           ((blocks - 1) * BLOCKLEN + (size_t)deque->rightindex));
-    res += blocks * sizeof(block);
+    res += store_size(&deque->s, Py_SIZE(deque));
     return PyLong_FromSize_t(res);
 }
 
@@ -1925,8 +1958,8 @@ deque_iter(PyObject *self)
     if (it == NULL)
         return NULL;
     Py_BEGIN_CRITICAL_SECTION(deque);
-    it->b = deque->leftblock;
-    it->index = deque->leftindex;
+    it->run = 0;
+    it->seq = deque->s.first;
     it->deque = (dequeobject*)Py_NewRef(deque);
     it->state = deque->state;
     it->counter = Py_SIZE(deque);
@@ -1986,17 +2019,14 @@ dequeiter_next_impl(dequeiterobject *it)
     }
     if (it->counter == 0)
         return NULL;
-    assert (!(it->b == it->deque->rightblock &&
-              it->index > it->deque->rightindex));
 
-    item = it->b->data[it->index];
-    it->index++;
-    it->counter--;
-    if (it->index == BLOCKLEN && it->counter > 0) {
-        CHECK_NOT_END(it->b->rightlink);
-        it->b = it->b->rightlink;
-        it->index = 0;
+    if (it->run == 0) {
+        it->run = run_right(&it->deque->s, it->seq, it->counter, &it->ptr);
+        it->seq += it->run;
     }
+    item = *it->ptr++;
+    it->run--;
+    it->counter--;
     return Py_NewRef(item);
 }
 
@@ -2099,8 +2129,8 @@ deque_reviter(dequeobject *deque)
     if (it == NULL)
         return NULL;
     Py_BEGIN_CRITICAL_SECTION(deque);
-    it->b = deque->rightblock;
-    it->index = deque->rightindex;
+    it->run = 0;
+    it->seq = deque->s.first + Py_SIZE(deque) - 1;
     it->deque = (dequeobject*)Py_NewRef(deque);
     it->state = deque->state;
     it->counter = Py_SIZE(deque);
@@ -2130,17 +2160,14 @@ dequereviter_next_impl(dequeiterobject *it)
                         "deque mutated during iteration");
         return NULL;
     }
-    assert (!(it->b == it->deque->leftblock &&
-              it->index < it->deque->leftindex));
 
-    item = it->b->data[it->index];
-    it->index--;
-    it->counter--;
-    if (it->index < 0 && it->counter > 0) {
-        CHECK_NOT_END(it->b->leftlink);
-        it->b = it->b->leftlink;
-        it->index = BLOCKLEN - 1;
+    if (it->run == 0) {
+        it->run = run_left(&it->deque->s, it->seq, it->counter, &it->ptr);
+        it->seq -= it->run;
     }
+    item = *it->ptr--;
+    it->run--;
+    it->counter--;
     return Py_NewRef(item);
 }
 
@@ -2322,7 +2349,6 @@ defdict_reduce(PyObject *op, PyObject *Py_UNUSED(dummy))
 PyDoc_STRVAR(defdict_class_getitem_doc,
 "defaultdicts are generic over two types, signifying (respectively) the types \
 of the dictionary's keys and values");
-
 
 static PyMethodDef defdict_methods[] = {
     {"__missing__", defdict_missing, METH_O,
@@ -2788,7 +2814,6 @@ tuplegetter_repr(PyObject *op)
                                 self->index, self->doc);
 }
 
-
 static PyMemberDef tuplegetter_members[] = {
     {"__doc__",  _Py_T_OBJECT, offsetof(_tuplegetterobject, doc), 0},
     {0}
@@ -2819,7 +2844,6 @@ static PyType_Spec tuplegetter_spec = {
               Py_TPFLAGS_IMMUTABLETYPE),
     .slots = tuplegetter_slots,
 };
-
 
 /* module level code ********************************************************/
 

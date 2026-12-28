@@ -98,7 +98,7 @@ class dequeobject_converter(self_converter):
  *
  * Pointers to the blocks are in a ring buffer, so that any item is found in
  * constant time.  When the ring is full, another one of twice the size takes
- * over, but the entries of the old one move only two at a time, whenever a
+ * over, but the entries of the old one move only eight at a time, whenever a
  * block is added or removed.  So there is no single slow append or pop, no
  * matter how long the deque is.
  *
@@ -174,7 +174,7 @@ ring_free(struct store *s, void **ring)
     PyMem_Free(ring);
 }
 
-/* Move up to two entries out of the old ring.  The n entries from p on are in
+/* Move up to eight entries out of the old ring.  The n entries from p on are in
    use; the others in the old ring were removed since it became the old one.
 
    This runs whenever the number of entries changes, and that is always often
@@ -193,7 +193,7 @@ ring_step(struct store *s, size_t p, Py_ssize_t n)
     if ((Py_ssize_t)(hi - (p + n)) > 0) {
         hi = p + n;
     }
-    for (int i = 0; i < 2 && (Py_ssize_t)(hi - lo) > 0; i++) {
+    for (int i = 0; i < 8 && (Py_ssize_t)(hi - lo) > 0; i++) {
         s->ring[lo & s->mask] = s->old[lo & s->oldmask];
         lo++;
     }

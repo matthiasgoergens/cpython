@@ -17,7 +17,8 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 # Where build.sh puts the builds; set HASH_BENCH_BUILDS to use another folder.
 BUILDS = os.environ.get("HASH_BENCH_BUILDS", os.path.join(HERE, "builds"))
-ARMS = {name: os.path.join(BUILDS, name, "python.exe")
+PYTHON = "python.exe" if sys.platform == "darwin" else "python"
+ARMS = {name: os.path.join(BUILDS, name, PYTHON)
         for name in ("vanilla-a", "vanilla-b", "patched")}
 WORKER = os.path.join(HERE, "worker.py")
 STARTUP_SPAWNS = 15

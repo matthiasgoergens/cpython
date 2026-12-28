@@ -2,11 +2,14 @@
 
     python relink.py <build-name> <seed> [<seed> ...]
 
-macOS only: it uses the Apple linker's -order_file and macOS nm options.
 For each seed, writes builds/<build-name>/python-lay-<seed>.exe, linked from the
-same object files as python.exe but with
+same object files as the built interpreter but with
   * the object files given to the linker in a random order, and
-  * every function placed in a random order via the linker's -order_file.
+  * every function placed in a random order, via -order_file of the Apple
+    linker on macOS and --section-ordering-file of GNU ld (2.43 or later) on
+    Linux.  The latter needs a build with -ffunction-sections (see build.sh).
+On Linux, the parts that GCC marks as cold, startup or exit code keep their
+usual place away from the other functions; only their object files move.
 Only the main executable is relinked; extension modules are left alone.
 """
 import os
@@ -21,9 +24,13 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 BUILDS = os.environ.get("HASH_BENCH_BUILDS", os.path.join(HERE, "builds"))
 
 
+MACOS = sys.platform == "darwin"
+PYTHON = "python.exe" if MACOS else "python"
+
+
 def link_command(build):
     with open(os.path.join(build, "make.log")) as f:
-        lines = [l for l in f if " -o python.exe " in l]
+        lines = [l for l in f if f" -o {PYTHON} " in l]
     assert len(lines) == 1, len(lines)
     return shlex.split(lines[0])
 
@@ -40,6 +47,18 @@ def text_symbols(build, objects):
     return out
 
 
+def text_sections(build, objects):
+    """[(object, section)] for every function section in the given ELF objects."""
+    out = []
+    for obj in objects:
+        res = subprocess.run(["readelf", "--section-headers", "--wide", obj],
+                             cwd=build, capture_output=True, text=True, check=True)
+        for name in re.findall(r"\] (\.text\.\S+) +PROGBITS", res.stdout):
+            if not re.match(r"\.text\.(unlikely|startup|exit|hot)\b", name):
+                out.append((obj, name))
+    return out
+
+
 def relink(build_name, seed):
     build = os.path.join(BUILDS, build_name)
     cmd = link_command(build)
@@ -49,19 +68,29 @@ def relink(build_name, seed):
 
     shuffled = objects[:]
     rng.shuffle(shuffled)
-    syms = text_symbols(build, objects)
+    syms = (text_symbols if MACOS else text_sections)(build, objects)
+    if not syms:
+        sys.exit(f"no functions to reorder in {build_name}")
     rng.shuffle(syms)
     order_path = os.path.join(build, f"layout-{seed}.order")
     with open(order_path, "w") as f:
-        for obj, sym in syms:
-            f.write(f"{os.path.basename(obj)}:{sym}\n")
+        if MACOS:
+            for obj, sym in syms:
+                f.write(f"{os.path.basename(obj)}:{sym}\n")
+        else:
+            f.write(".text : {\n")
+            for obj, section in syms:
+                f.write(f"  {obj}({section})\n")
+            f.write("}\n")
 
     exe = f"python-lay-{seed}.exe"
     i = rest.index("-o")
     rest[i + 1] = exe
     # keep the compiler driver and its leading flags first, then objects, then libs
     head, tail = rest[:i + 2], rest[i + 2:]
-    full = head + shuffled + tail + [f"-Wl,-order_file,{order_path}"]
+    full = head + shuffled + tail + [
+        f"-Wl,-order_file,{order_path}" if MACOS
+        else f"-Wl,--section-ordering-file={order_path}"]
     res = subprocess.run(full, cwd=build, capture_output=True, text=True)
     if res.returncode != 0:
         sys.exit(f"link failed for {build_name}/{seed}:\n{res.stderr[-2000:]}")
@@ -76,6 +105,7 @@ def addresses(exe, names):
         m = re.match(r"([0-9a-f]+) [tT] (\S+)$", line)
         if m and m.group(2) in names:
             found[m.group(2)] = int(m.group(1), 16)
+    assert len(found) == len(names), (exe, found)
     return found
 
 
@@ -83,6 +113,8 @@ if __name__ == "__main__":
     build_name = sys.argv[1]
     probe = ["_long_hash", "__Py_HashDouble", "_tuple_hash", "__PyEval_EvalFrameDefault",
              "_PyObject_Hash", "__PyObject_Malloc"]
+    if not MACOS:                               # no extra underscore on ELF
+        probe = [name[1:] for name in probe]
     seeds = []
     for arg in sys.argv[2:]:                    # "0-29" expands to a range
         m = re.fullmatch(r"(\d+)-(\d+)", arg)

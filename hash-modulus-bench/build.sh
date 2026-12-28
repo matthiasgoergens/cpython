@@ -17,5 +17,12 @@ cd "$build"
 if [ ! -f Makefile ]; then
     "$src/configure" --quiet > configure.log 2>&1
 fi
-make --jobs="$jobs" > make.log 2>&1
-./python.exe -c "import sys, decimal, _decimal; print(sys.version); print(sys.hash_info)"
+# relink.py needs every function in a section of its own on Linux; on macOS the
+# linker can move functions without that.
+extra=""
+if [ "$(uname)" = Linux ]; then
+    extra="${HASH_BENCH_EXTRA_CFLAGS--ffunction-sections}"
+fi
+make --jobs="$jobs" EXTRA_CFLAGS="$extra" > make.log 2>&1
+if [ -f python.exe ]; then exe=./python.exe; else exe=./python; fi
+"$exe" -c "import sys, decimal, _decimal; print(sys.version); print(sys.hash_info)"

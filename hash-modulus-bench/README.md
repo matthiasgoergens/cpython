@@ -45,8 +45,40 @@ The fixed-layout figures differ somewhat: there the same benchmarks gave +22.2%
 for 64-bit ints, +25.0% for 128-bit ints, +70.4% for 4096-bit ints, +46.8%
 for random floats and +50.4% for floats with a wide range of exponents.
 
-They were measured on an Apple silicon Mac with Apple clang 17, with the
+The figures above were measured on an Apple silicon Mac with Apple clang 17, with the
 default `./configure` options (`-O3`, no PGO, no LTO).
+
+## Results on x86-64
+
+The same design on Linux, on an Intel Core i9-13900K with GCC 16.2.1 and GNU
+ld 2.47, also with the default `./configure` options (`-O3`, no PGO, no LTO).
+30 blocks, seed 3, in `results-o3-layouts-x86-64.jsonl`:
+
+| Workload | Change | 95% interval | A/A control | 95% interval |
+|---|---|---|---|---|
+| small ints (0 to 19,999) | -2.9% | -8.1% to +2.2% | -1.9% | -7.3% to +3.8% |
+| 64-bit ints | +15.6% | +11.7% to +20.1% | +1.7% | -1.2% to +5.8% |
+| 128-bit ints | +33.6% | +31.2% to +36.1% | +2.1% | -1.3% to +6.6% |
+| 4096-bit ints | +94.4% | +89.2% to +98.9% | +0.1% | -0.9% to +1.2% |
+| integral floats | +2.9% | -0.3% to +7.0% | -1.8% | -5.7% to +1.3% |
+| random floats in [0, 1) | +35.6% | +30.5% to +41.1% | -2.6% | -5.8% to +0.2% |
+| floats with a wide range of exponents | +31.2% | +29.9% to +32.5% | +0.6% | -1.4% to +3.9% |
+| strings (control) | +3.9% | +0.6% to +8.6% | +3.0% | +0.1% to +7.7% |
+
+The A/A control is the unpatched build in a second random layout.
+
+The machine was busy with other work, so some runs are far slower than the
+rest and the intervals are wider than on the Mac. Such runs are also behind
+the figure for strings, whose hash the patch doesn't change: the median over
+the blocks is +0.7% there. All runs are in the file and in the table.
+
+This CPU has fast and slow cores. All runs were kept on the fast ones, but
+not on one particular core.
+
+On Linux `build.sh` compiles with `-ffunction-sections`, so that `relink.py`
+can move single functions. In seven object files that were compared, among
+them `pyhash.o` and `longobject.o`, the functions had the same instructions
+as in a plain build. Code that GCC marks as cold keeps its usual place.
 
 ## Design
 
@@ -63,8 +95,8 @@ sign-flip randomisation p-value with Holm's correction.
 
 In `run_layout.py` the arms of block k are the unpatched build with layout
 seed k, the unpatched build with layout seed 100 + k, and the patched build
-with layout seed k. `relink.py` makes those executables. It is for macOS
-only.
+with layout seed k. `relink.py` makes those executables, on macOS and on
+Linux.
 
 ## Running it
 
@@ -86,7 +118,7 @@ Check that the patched build keeps the documented relations between the
 hashes of `int`, `float`, `Fraction`, `Decimal` and `complex`:
 
 ```sh
-builds/patched/python.exe check.py
+builds/patched/python.exe check.py    # on Linux: builds/patched/python
 ```
 
 All benchmarks, 30 blocks, and the analysis:
@@ -96,12 +128,18 @@ python3 run.py my-results.jsonl 30
 python3 analyse.py my-results.jsonl
 ```
 
-With random layouts (macOS):
+With random layouts:
 
 ```sh
 python3 relink.py vanilla-a 0-29 100-129
 python3 relink.py patched 0-29
 python3 run_layout.py my-layouts.jsonl 30 1 hash_int_1digit,hash_int_64bit,hash_float_integral,hash_float_random,hash_tuple_int_float,dict_int_1digit,dict_float_random,dict_tuple_int_float,set_float_random,set_tuple_int_float,ctl_hash_str,ctl_loop_add,ctl_sort_floats,startup
+```
+
+The x86-64 run, on the fast cores (0 to 15 on that CPU):
+
+```sh
+taskset --cpu-list 0-15 python3 run_layout.py results-o3-layouts-x86-64.jsonl 30 3 hash_int_1digit,hash_int_64bit,hash_int_128bit,hash_int_4096bit,hash_float_integral,hash_float_random,hash_float_wide_exp,ctl_hash_str
 ```
 
 `run.py` appends to its results file and skips what is already there, so an

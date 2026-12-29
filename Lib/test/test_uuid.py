@@ -1356,6 +1356,20 @@ class BaseTestUUID:
 
             self.assertNotEqual(parent_value, child_value)
 
+    def test_hash(self):
+        u = self.uuid.UUID('12345678-1234-5678-1234-567812345678')
+        self.assertEqual(hash(u), hash(self.uuid.UUID(int=u.int)))
+        # All implementations must agree.
+        self.assertEqual(hash(u), hash(py_uuid.UUID(int=u.int)))
+
+    def test_hash_collisions(self):
+        # The hash must not be derived from the hash of the integer value,
+        # which is not randomized: these integers all have hash 0.
+        modulus = sys.hash_info.modulus
+        uuids = [self.uuid.UUID(int=i * modulus) for i in range(1, 101)]
+        self.assertEqual({hash(u.int) for u in uuids}, {0})
+        self.assertGreater(len({hash(u) for u in uuids}), 90)
+
     def test_uuid_weakref(self):
         # bpo-35701: check that weak referencing to a UUID object can be created
         strong = self.uuid.uuid4()

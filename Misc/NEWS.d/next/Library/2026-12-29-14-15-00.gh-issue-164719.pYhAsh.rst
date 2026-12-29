@@ -1,0 +1,4 @@
+The pure Python implementation of :class:`uuid.UUID` now computes the hash of a
+UUID from its bytes instead of its integer value, so that it is covered by hash
+randomization. Previously, UUIDs could be crafted to share one hash value, which
+made building a :class:`set` or :class:`dict` of them take quadratic time.

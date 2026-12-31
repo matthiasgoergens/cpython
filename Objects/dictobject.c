@@ -1514,12 +1514,16 @@ compare_unicode_generic_threadsafe(PyDictObject *mp, PyDictKeysObject *dk,
         }
 
         if (unicode_get_hash(startkey) == hash) {
+            uint8_t log2_size = dk->dk_log2_size;
+            uint8_t kind = dk->dk_kind;
             int cmp = PyObject_RichCompareBool(startkey, key, Py_EQ);
             Py_DECREF(startkey);
             if (cmp < 0) {
                 return DKIX_ERROR;
             }
-            if (dk == _Py_atomic_load_ptr_relaxed(&mp->ma_keys) &&
+            /* See compare_unicode_generic() for the size and the kind. */
+            if (dk == _Py_atomic_load_ptr_acquire(&mp->ma_keys) &&
+                dk->dk_log2_size == log2_size && dk->dk_kind == kind &&
                 startkey == _Py_atomic_load_ptr_relaxed(&ep->me_key)) {
                 return cmp;
             }
@@ -1592,12 +1596,16 @@ compare_generic_threadsafe(PyDictObject *mp, PyDictKeysObject *dk,
         if (startkey == NULL || !_Py_TryIncrefCompare(&ep->me_key, startkey)) {
             return DKIX_KEY_CHANGED;
         }
+        uint8_t log2_size = dk->dk_log2_size;
+        uint8_t kind = dk->dk_kind;
         int cmp = PyObject_RichCompareBool(startkey, key, Py_EQ);
         Py_DECREF(startkey);
         if (cmp < 0) {
             return DKIX_ERROR;
         }
-        if (dk == _Py_atomic_load_ptr_relaxed(&mp->ma_keys) &&
+        /* See compare_generic() for the size and the kind. */
+        if (dk == _Py_atomic_load_ptr_acquire(&mp->ma_keys) &&
+            dk->dk_log2_size == log2_size && dk->dk_kind == kind &&
             startkey == _Py_atomic_load_ptr_relaxed(&ep->me_key)) {
             return cmp;
         }

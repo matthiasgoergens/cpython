@@ -1844,6 +1844,41 @@ class DictTest(unittest.TestCase):
             armed = True
             self.assertEqual(d.get(Evil(299), 'missing'), 'missing')
 
+    def test_smaller_keys_at_same_address_in_free_threaded_get(self):
+        # gh-164739: like the test above, with sizes for which the allocator
+        # of the free-threaded build uses the address again.  There, get()
+        # has a lookup of its own.
+        class Key:
+            def __init__(self, h):
+                self.h = h
+            def __hash__(self):
+                return self.h
+
+        class Evil(Key):
+            __hash__ = Key.__hash__
+            def __eq__(self, other):
+                nonlocal armed
+                if armed:
+                    armed = False
+                    d.clear()
+                    d.update(small)
+                return True
+
+        for n in 307, 614, 1000, 1228, 2457:
+            big = [Key(i) for i in range(n)]
+            small = {Key(100_000 + i): None for i in range(n // 2 + 2)}
+            keep = []
+            for i in range(200):
+                # Change which gaps there are in the heap.
+                keep.append([small.copy() for _ in range(i % 7)])
+                if i % 9 == 8:
+                    keep.clear()
+                d = {}
+                for k in big:
+                    d[k] = [k]
+                armed = True
+                self.assertEqual(d.get(Evil(n - 1), 'missing'), 'missing')
+
     def test_rebuild_with_other_hashes_during_lookup(self):
         # gh-164739: the comparison fills the dict again with the same keys
         # but other hashes.  The new keys object can be at the address of

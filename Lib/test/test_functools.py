@@ -2397,13 +2397,14 @@ class TestLRUC(TestLRU, unittest.TestCase):
             def __hash__(self):
                 return 1
             def __eq__(self, other):
-                nonlocal count
+                nonlocal compared
                 pair = self.name + other.name
-                if pair == 'BF' and f.cache_info().currsize == 1:
+                if (pair == 'BF' and equal_at is None
+                        and f.cache_info().currsize == 1):
                     f(G)
                 if pair == 'BG':
-                    count += 1
-                    return count == 3
+                    compared += 1
+                    return compared == equal_at
                 return pair in equal
 
         class Result:
@@ -2411,19 +2412,28 @@ class TestLRUC(TestLRU, unittest.TestCase):
                 self.name = name
             def __del__(self):
                 if self.name == 'C':
-                    f(B)
+                    found.append(f(B).name)
 
         @self.module.lru_cache(maxsize=2)
         def f(key):
+            nonlocal equal_at
+            if key is G and equal_at is None:
+                # The lookup before this call is repeated after it.  The next
+                # comparison is part of the addition.  One lookup can compare
+                # B and G more than once, depending on the hash.
+                equal_at = 2 * compared + 1
             return Result(key.name)
 
         A, B, C, D, E, F, G = map(Key, 'ABCDEFG')
         equal = set()
-        count = 0
+        compared = 0
+        equal_at = None
+        found = []
         f(A); f(B); f(A)
         equal |= {'AB', 'CA'}
         f(C); f(D); f(E); f(F)
-        self.assertEqual(count, 3)
+        # C's __del__ has found the new entry.
+        self.assertEqual(found, ['G'])
         for key in A, B, C, D, E, F, G:
             self.assertIsInstance(f(key), Result)
         f.cache_clear()
